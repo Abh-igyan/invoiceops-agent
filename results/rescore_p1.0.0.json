@@ -1,0 +1,150 @@
+{
+  "v0": {
+    "n": 36,
+    "published_correct": 22,
+    "corrected_correct": 25,
+    "published_cost_weighted_error": 2.6944,
+    "corrected_cost_weighted_error": 2.6111,
+    "repaired_cases": [
+      {
+        "case_id": "INV-4246",
+        "run": 1,
+        "decision_in_raw_answer": "reject",
+        "expected": "reject"
+      },
+      {
+        "case_id": "INV-4081",
+        "run": 3,
+        "decision_in_raw_answer": "approve",
+        "expected": "approve"
+      },
+      {
+        "case_id": "INV-4275",
+        "run": 3,
+        "decision_in_raw_answer": "hold",
+        "expected": "hold"
+      }
+    ],
+    "raw_answer_unreadable": []
+  },
+  "v1": {
+    "n": 36,
+    "published_correct": 30,
+    "corrected_correct": 34,
+    "published_cost_weighted_error": 0.1667,
+    "corrected_cost_weighted_error": 0.0556,
+    "repaired_cases": [
+      {
+        "case_id": "INV-4111",
+        "run": 1,
+        "decision_in_raw_answer": "reject",
+        "expected": "reject"
+      },
+      {
+        "case_id": "INV-4111",
+        "run": 2,
+        "decision_in_raw_answer": "reject",
+        "expected": "reject"
+      },
+      {
+        "case_id": "INV-4152",
+        "run": 2,
+        "decision_in_raw_answer": "hold",
+        "expected": "hold"
+      },
+      {
+        "case_id": "INV-4352",
+        "run": 2,
+        "decision_in_raw_answer": "escalate_to_human",
+        "expected": "escalate_to_human"
+      },
+      {
+        "case_id": "INV-4246",
+        "run": 3,
+        "decision_in_raw_answer": "reject",
+        "expected": "reject"
+      }
+    ],
+    "raw_answer_unreadable": []
+  },
+  "v2": {
+    "n": 36,
+    "published_correct": 35,
+    "corrected_correct": 36,
+    "published_cost_weighted_error": 0.0278,
+    "corrected_cost_weighted_error": 0.0,
+    "repaired_cases": [
+      {
+        "case_id": "INV-4219",
+        "run": 1,
+        "decision_in_raw_answer": "reject",
+        "expected": "reject"
+      }
+    ],
+    "raw_answer_unreadable": []
+  },
+  "v3": {
+    "n": 36,
+    "published_correct": 27,
+    "corrected_correct": 36,
+    "published_cost_weighted_error": 0.25,
+    "corrected_cost_weighted_error": 0.0,
+    "repaired_cases": [
+      {
+        "case_id": "INV-4219",
+        "run": 1,
+        "decision_in_raw_answer": "reject",
+        "expected": "reject"
+      },
+      {
+        "case_id": "INV-4377",
+        "run": 1,
+        "decision_in_raw_answer": "reject",
+        "expected": "reject"
+      },
+      {
+        "case_id": "INV-4002",
+        "run": 2,
+        "decision_in_raw_answer": "approve",
+        "expected": "approve"
+      },
+      {
+        "case_id": "INV-4081",
+        "run": 2,
+        "decision_in_raw_answer": "approve",
+        "expected": "approve"
+      },
+      {
+        "case_id": "INV-4152",
+        "run": 2,
+        "decision_in_raw_answer": "hold",
+        "expected": "hold"
+      },
+      {
+        "case_id": "INV-4002",
+        "run": 3,
+        "decision_in_raw_answer": "approve",
+        "expected": "approve"
+      },
+      {
+        "case_id": "INV-4152",
+        "run": 3,
+        "decision_in_raw_answer": "hold",
+        "expected": "hold"
+      },
+      {
+        "case_id": "INV-4219",
+        "run": 3,
+        "decision_in_raw_answer": "reject",
+        "expected": "reject"
+      },
+      {
+        "case_id": "INV-4301",
+        "run": 3,
+        "decision_in_raw_answer": "hold",
+        "expected": "hold"
+      }
+    ],
+    "raw_answer_unreadable": []
+  }
+}
