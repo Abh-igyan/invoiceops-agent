@@ -97,13 +97,13 @@ def generate_dataset(
         "invoice_history": [h.model_dump() for h in history],
     }
     (generated_dir / "erp_seed.json").write_text(
-        json.dumps(erp_payload, indent=2), encoding="utf-8"
+        json.dumps(erp_payload, indent=2), encoding="utf-8", newline="\n"
     )
     (generated_dir / "policies_manifest.json").write_text(
-        json.dumps([c.model_dump() for c in clauses], indent=2), encoding="utf-8"
+        json.dumps([c.model_dump() for c in clauses], indent=2), encoding="utf-8", newline="\n"
     )
     (generated_dir / "cases_manifest.json").write_text(
-        json.dumps([c.model_dump() for c in cases], indent=2), encoding="utf-8"
+        json.dumps([c.model_dump() for c in cases], indent=2), encoding="utf-8", newline="\n"
     )
 
     split_payload = _build_stratified_splits(
@@ -112,11 +112,11 @@ def generate_dataset(
         dev_ratio=cfg.evaluation.dev_split_ratio,
     )
     split_file = splits_dir / "frozen_split_v1.json"
-    split_file.write_text(json.dumps(split_payload, indent=2), encoding="utf-8")
+    split_file.write_text(json.dumps(split_payload, indent=2), encoding="utf-8", newline="\n")
 
     calibration_payload = _build_judge_calibration_set(cases)
     cal_file = splits_dir / "judge_calibration_40.json"
-    cal_file.write_text(json.dumps(calibration_payload, indent=2), encoding="utf-8")
+    cal_file.write_text(json.dumps(calibration_payload, indent=2), encoding="utf-8", newline="\n")
 
     return {
         "vendors": len(vendors),

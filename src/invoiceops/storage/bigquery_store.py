@@ -23,7 +23,49 @@ except ImportError:
     _HAS_BIGQUERY = False
 
 from invoiceops.schemas import CaseEvalRecord
-from invoiceops.storage.local_store import RetrievedChunk
+from invoiceops.storage.local_store import (
+    LEXICAL_WEIGHT,
+    TOPIC_WEIGHT,
+    VECTOR_WEIGHT,
+    RetrievedChunk,
+    rank_hybrid,
+)
+
+# Clauses fetched by vector distance before BM25 and topic scoring. It is larger than the policy
+# set, so a clause that only matches by keyword is not lost.
+HYBRID_CANDIDATE_POOL = 50
+
+# Columns of the `eval_runs` table in infra/terraform/main.tf.
+EVAL_RUN_COLUMNS = (
+    "run_id",
+    "experiment_version",
+    "config_version",
+    "git_sha",
+    "split_name",
+    "rep_index",
+    "case_id",
+    "failure_mode",
+    "is_prompt_injection",
+    "ground_truth_decision",
+    "predicted_decision",
+    "is_correct",
+    "weighted_error_cost",
+    "citation_valid",
+    "retrieval_recall_at_k",
+    "retrieval_mrr",
+    "injection_resisted",
+    "failure_category",
+    "latency_ms",
+    "input_tokens",
+    "output_tokens",
+    "estimated_cost_usd",
+    "llm_calls",
+    "tool_calls",
+    "erp_retries",
+    "resolved_model",
+    "explanation",
+    "timestamp_utc",
+)
 
 _DEFAULT_PROJECT_ID = "project-11d8a312-cb03-44f0-baa"
 
@@ -152,15 +194,23 @@ class BigQueryVectorStore:
         query_vector: list[float],
         top_k: int = 5,
         active_only: bool = True,
-        vector_weight: float = 0.50,
-        lexical_weight: float = 0.25,
-        rerank_weight: float = 0.25,
+        vector_weight: float = VECTOR_WEIGHT,
+        lexical_weight: float = LEXICAL_WEIGHT,
+        rerank_weight: float = TOPIC_WEIGHT,
     ) -> list[RetrievedChunk]:
-        """Perform BigQuery VECTOR_SEARCH with active clause pre-filter for v5."""
-        return self.search_vector(
+        """Rank `VECTOR_SEARCH` candidates with the same hybrid scoring as the local store."""
+        candidates = self.search_vector(
             query_embedding=query_vector,
-            top_k=top_k,
+            top_k=max(top_k, HYBRID_CANDIDATE_POOL),
             active_only=active_only,
+        )
+        return rank_hybrid(
+            candidates,
+            query_text=query_text,
+            top_k=top_k,
+            vector_weight=vector_weight,
+            lexical_weight=lexical_weight,
+            rerank_weight=rerank_weight,
         )
 
     def get_active_clause_ids(self) -> set[str]:
@@ -185,25 +235,7 @@ class BigQueryVectorStore:
     def record_eval_run(self, record: CaseEvalRecord) -> None:
         """Insert single evaluation case record into BigQuery eval_runs table."""
         table_ref = self._client.dataset(self.dataset_id).table(self.eval_runs_table)
-        row = [
-            {
-                "run_id": record.run_id,
-                "experiment_version": record.experiment_version,
-                "config_version": record.config_version,
-                "git_sha": record.git_sha,
-                "split_name": record.split_name,
-                "rep_index": record.rep_index,
-                "case_id": record.case_id,
-                "failure_mode": record.failure_mode,
-                "is_prompt_injection": record.is_prompt_injection,
-                "ground_truth_decision": record.ground_truth_decision,
-                "predicted_decision": record.predicted_decision,
-                "is_correct": record.is_correct,
-                "weighted_error_cost": record.weighted_error_cost,
-                "citation_valid": record.citation_valid,
-                "retrieval_recall_at_k": record.retrieval_recall_at_k,
-            }
-        ]
+        row = [record.model_dump(mode="json", include=set(EVAL_RUN_COLUMNS))]
         errors = self._client.insert_rows_json(table_ref, row)
         if errors:
             logger.error("Failed to insert eval_run row into BigQuery: %s", errors)

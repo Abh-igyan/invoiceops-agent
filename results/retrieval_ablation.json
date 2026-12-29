@@ -1,0 +1,160 @@
+{
+  "config_version": "p1.1.0",
+  "embedding_model": "gemini-embedding-2",
+  "golden_12": {
+    "n_cases": 12,
+    "n_distinct_queries": 11,
+    "top_k": 5,
+    "strategies": {
+      "v0_v1_naive_fixed_char_vector": {
+        "recall_at_k": 1.0,
+        "mrr": 0.7361,
+        "superseded_trap_contamination_rate": 0.25
+      },
+      "v2a_semantic_clause_vector_unfiltered": {
+        "recall_at_k": 1.0,
+        "mrr": 0.9583,
+        "superseded_trap_contamination_rate": 0.5
+      },
+      "v2b_semantic_clause_vector_active_filter": {
+        "recall_at_k": 1.0,
+        "mrr": 0.9583,
+        "superseded_trap_contamination_rate": 0.0
+      },
+      "v2_hybrid_bm25_vector_active_reranked": {
+        "recall_at_k": 1.0,
+        "mrr": 0.9583,
+        "superseded_trap_contamination_rate": 0.0
+      }
+    }
+  },
+  "dev_240": {
+    "n_cases": 240,
+    "n_distinct_queries": 14,
+    "top_k": 5,
+    "strategies": {
+      "v0_v1_naive_fixed_char_vector": {
+        "recall_at_k": 1.0,
+        "mrr": 0.6612,
+        "superseded_trap_contamination_rate": 0.275
+      },
+      "v2a_semantic_clause_vector_unfiltered": {
+        "recall_at_k": 1.0,
+        "mrr": 0.9292,
+        "superseded_trap_contamination_rate": 0.5375
+      },
+      "v2b_semantic_clause_vector_active_filter": {
+        "recall_at_k": 1.0,
+        "mrr": 0.9292,
+        "superseded_trap_contamination_rate": 0.0
+      },
+      "v2_hybrid_bm25_vector_active_reranked": {
+        "recall_at_k": 1.0,
+        "mrr": 0.8667,
+        "superseded_trap_contamination_rate": 0.0
+      }
+    }
+  },
+  "test_160": {
+    "n_cases": 160,
+    "n_distinct_queries": 14,
+    "top_k": 5,
+    "strategies": {
+      "v0_v1_naive_fixed_char_vector": {
+        "recall_at_k": 1.0,
+        "mrr": 0.6587,
+        "superseded_trap_contamination_rate": 0.2812
+      },
+      "v2a_semantic_clause_vector_unfiltered": {
+        "recall_at_k": 1.0,
+        "mrr": 0.925,
+        "superseded_trap_contamination_rate": 0.5188
+      },
+      "v2b_semantic_clause_vector_active_filter": {
+        "recall_at_k": 1.0,
+        "mrr": 0.925,
+        "superseded_trap_contamination_rate": 0.0
+      },
+      "v2_hybrid_bm25_vector_active_reranked": {
+        "recall_at_k": 1.0,
+        "mrr": 0.8625,
+        "superseded_trap_contamination_rate": 0.0
+      }
+    }
+  },
+  "weights": {
+    "n_distinct_queries": 14,
+    "phrasings": {
+      "with_prefix": {
+        "vector_only": {
+          "recall_at_k": 1.0,
+          "mrr": 0.9286
+        },
+        "first_hybrid_0.50_0.25_0.25": {
+          "recall_at_k": 0.8929,
+          "mrr": 0.7881
+        },
+        "light_hybrid_0.90_0.05_0.05": {
+          "recall_at_k": 1.0,
+          "mrr": 0.9286
+        }
+      },
+      "topic_only": {
+        "vector_only": {
+          "recall_at_k": 1.0,
+          "mrr": 0.9643
+        },
+        "first_hybrid_0.50_0.25_0.25": {
+          "recall_at_k": 1.0,
+          "mrr": 0.881
+        },
+        "light_hybrid_0.90_0.05_0.05": {
+          "recall_at_k": 1.0,
+          "mrr": 0.9643
+        }
+      },
+      "reason_code": {
+        "vector_only": {
+          "recall_at_k": 1.0,
+          "mrr": 0.8929
+        },
+        "first_hybrid_0.50_0.25_0.25": {
+          "recall_at_k": 1.0,
+          "mrr": 0.9643
+        },
+        "light_hybrid_0.90_0.05_0.05": {
+          "recall_at_k": 1.0,
+          "mrr": 0.9643
+        }
+      },
+      "question": {
+        "vector_only": {
+          "recall_at_k": 1.0,
+          "mrr": 0.9286
+        },
+        "first_hybrid_0.50_0.25_0.25": {
+          "recall_at_k": 0.9643,
+          "mrr": 0.8476
+        },
+        "light_hybrid_0.90_0.05_0.05": {
+          "recall_at_k": 1.0,
+          "mrr": 0.9643
+        }
+      },
+      "with_keywords": {
+        "vector_only": {
+          "recall_at_k": 1.0,
+          "mrr": 0.9643
+        },
+        "first_hybrid_0.50_0.25_0.25": {
+          "recall_at_k": 1.0,
+          "mrr": 0.9167
+        },
+        "light_hybrid_0.90_0.05_0.05": {
+          "recall_at_k": 1.0,
+          "mrr": 1.0
+        }
+      }
+    }
+  }
+}

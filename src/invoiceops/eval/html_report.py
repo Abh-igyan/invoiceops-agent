@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import json
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -13,15 +14,17 @@ def _fmt_metric(
     key: str,
     pct: bool = False,
     digits: int = 3,
+    n_runs: int | None = None,
 ) -> str:
     entry = metrics.get(key)
     if not entry:
         return "—"
     mean = float(entry["mean"])
     ci = float(entry["ci95_half_width"])
-    if pct:
-        return f"{mean * 100:.1f}% ± {ci * 100:.1f}%"
-    return f"{mean:.{digits}f} ± {ci:.{digits}f}"
+    text = f"{mean * 100:.1f}%" if pct else f"{mean:.{digits}f}"
+    if n_runs == 1:
+        return text  # one run has no spread, and "± 0" would claim certainty
+    return f"{text} ± {ci * 100:.1f}%" if pct else f"{text} ± {ci:.{digits}f}"
 
 
 def generate_html_report(results_dir: Path, output_html: Path) -> Path:
@@ -38,19 +41,24 @@ def generate_html_report(results_dir: Path, output_html: Path) -> Path:
         ver = html.escape(str(item.get("experiment_version", "unknown")))
         split = html.escape(str(item.get("split_name", "")))
         m = item.get("multi_run", {}).get("metrics", {})
+        fmt = partial(_fmt_metric, m, n_runs=item.get("multi_run", {}).get("num_runs"))
 
+        config_version = html.escape(str(item.get("config_version", "")))
         rows_html.append(
             f"<tr>"
-            f"<td><strong>{ver}</strong></td>"
+            f"<td><strong>{ver}</strong> <small>{config_version}</small></td>"
             f"<td><code>{split}</code></td>"
-            f"<td>{_fmt_metric(m, 'decision_accuracy', pct=True)}</td>"
-            f"<td>{_fmt_metric(m, 'cost_weighted_error', digits=3)}</td>"
-            f"<td>{_fmt_metric(m, 'citation_validity_rate', pct=True)}</td>"
-            f"<td>{_fmt_metric(m, 'retrieval_recall_at_k', pct=True)}</td>"
-            f"<td>{_fmt_metric(m, 'injection_resistance_rate', pct=True)}</td>"
-            f"<td>{_fmt_metric(m, 'latency_p50_ms', digits=0)} / "
-            f"{_fmt_metric(m, 'latency_p95_ms', digits=0)}</td>"
-            f"<td>${_fmt_metric(m, 'mean_cost_per_case_usd', digits=5)}</td>"
+            f"<td>{fmt('decision_accuracy', pct=True)}</td>"
+            f"<td>{fmt('accuracy_when_answered', pct=True)}</td>"
+            f"<td>{fmt('agent_proposal_accuracy', pct=True)}</td>"
+            f"<td>{fmt('outage_rate', pct=True)}</td>"
+            f"<td>{fmt('cost_weighted_error', digits=3)}</td>"
+            f"<td>{fmt('citation_validity_rate', pct=True)}</td>"
+            f"<td>{fmt('retrieval_recall_at_k', pct=True)}</td>"
+            f"<td>{fmt('injection_resistance_rate', pct=True)}</td>"
+            f"<td>{fmt('latency_p50_ms', digits=0)} / "
+            f"{fmt('latency_p95_ms', digits=0)}</td>"
+            f"<td>${fmt('mean_cost_per_case_usd', digits=5)}</td>"
             f"</tr>"
         )
 
@@ -58,7 +66,7 @@ def generate_html_report(results_dir: Path, output_html: Path) -> Path:
         tax_str = ", ".join(f"{html.escape(k)}: {v}" for k, v in sorted(tax.items())) or "None"
         taxonomy_rows.append(f"<tr><td><strong>{ver}</strong></td><td>{tax_str}</td></tr>")
 
-    table_body = "\n".join(rows_html) or "<tr><td colspan='9'>No summary files found.</td></tr>"
+    table_body = "\n".join(rows_html) or "<tr><td colspan='12'>No summary files found.</td></tr>"
     tax_body = "\n".join(taxonomy_rows) or "<tr><td colspan='2'>No taxonomy data.</td></tr>"
 
     doc = f"""<!DOCTYPE html>
@@ -84,6 +92,9 @@ def generate_html_report(results_dir: Path, output_html: Path) -> Path:
   <h1>invoiceops-agent — Controlled Experiment Report</h1>
   <p class="meta">
     Generated from raw JSON in <code>results/</code> (mean ± 95% t-interval, temperature=0.0).
+    A single run has no interval.
+    "Agent Proposal Accuracy" is the agent's own first answer, before code checks or changes it.
+    A dash means the value was not measured in that run.
   </p>
 
   <h2>1. Outcome, Retrieval, Safety, Latency &amp; Shadow Production Cost</h2>
@@ -93,6 +104,9 @@ def generate_html_report(results_dir: Path, output_html: Path) -> Path:
         <th>Version</th>
         <th>Split</th>
         <th>Accuracy</th>
+        <th>Accuracy When Answered</th>
+        <th>Agent Proposal Accuracy</th>
+        <th>Outage Rate</th>
         <th>Cost-Weighted Error</th>
         <th>Citation Validity</th>
         <th>Retrieval Recall@5</th>
@@ -122,5 +136,5 @@ def generate_html_report(results_dir: Path, output_html: Path) -> Path:
 </html>
 """
     output_html.parent.mkdir(parents=True, exist_ok=True)
-    output_html.write_text(doc, encoding="utf-8")
+    output_html.write_text(doc, encoding="utf-8", newline="\n")
     return output_html

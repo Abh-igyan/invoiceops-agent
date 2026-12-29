@@ -8,6 +8,7 @@ import os
 import statistics
 import sys
 import time
+from itertools import zip_longest
 from pathlib import Path
 
 import httpx
@@ -46,7 +47,8 @@ async def send_request(
                 dec = payload.get("decision", {})
                 decision_val = dec.get("decision")
                 reason_codes = dec.get("reason_codes", [])
-                if "ERP_OR_RETRIEVAL_UNAVAILABLE" in reason_codes:
+                # HTTP 200 with "something was down, ask a person" is not a processed invoice
+                if any(code.endswith("_UNAVAILABLE") for code in reason_codes):
                     is_ok = False
             except Exception:
                 pass
@@ -75,6 +77,15 @@ async def send_request(
         )
 
 
+def pick_across_failure_modes(manifest: list[dict], n: int) -> list[dict]:
+    """Take one case per failure mode in turn, because the manifest starts with 80 clean ones."""
+    by_mode: dict[str, list[dict]] = {}
+    for case in manifest:
+        by_mode.setdefault(case["failure_mode"], []).append(case)
+    mixed = [c for group in zip_longest(*by_mode.values()) for c in group if c is not None]
+    return mixed[:n]
+
+
 async def run_load_test(
     base_url: str,
     concurrency: int = 5,
@@ -88,14 +99,16 @@ async def run_load_test(
     # Find sample cases from manifest or data/invoices
     manifest_path = REPO_ROOT / "data" / "generated" / "cases_manifest.json"
     tasks_list: list[tuple[Path, str, str]] = []
+    truth: dict[str, str] = {}
 
     if manifest_path.exists():
         with manifest_path.open("r", encoding="utf-8") as f:
             manifest = json.load(f)
-        for c in manifest[:total_requests]:
+        for c in pick_across_failure_modes(manifest, total_requests):
             pdf = REPO_ROOT / c.get("pdf_path", "")
             cid = c.get("case_id", "")
             vid = c.get("invoice", {}).get("vendor_id", "VEN-001")
+            truth[cid] = c["ground_truth_decision"]
             if pdf.exists():
                 tasks_list.append((pdf, cid, vid))
 
@@ -139,6 +152,9 @@ async def run_load_test(
         "concurrency": concurrency,
         "ok_count": ok_count,
         "error_count": error_count,
+        "correct_decision_count": sum(
+            1 for r in results if r["ok"] and r["decision"] == truth.get(r["case_id"])
+        ),
         "error_rate_pct": round(error_count / max(len(results), 1) * 100, 2),
         "total_elapsed_seconds": round(total_elapsed_s, 2),
         "throughput_rps": round(len(results) / max(total_elapsed_s, 0.001), 2),
@@ -151,7 +167,7 @@ async def run_load_test(
     out_dir = REPO_ROOT / "results"
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / "cloud_run_load_test.json"
-    with out_path.open("w", encoding="utf-8") as f:
+    with out_path.open("w", encoding="utf-8", newline="\n") as f:
         json.dump({"report": report, "raw_results": results}, f, indent=2)
 
     return report

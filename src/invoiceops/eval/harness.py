@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
+import hashlib
 import json
+import logging
 import subprocess
 import uuid
 from datetime import UTC, datetime
@@ -27,6 +28,7 @@ from invoiceops.eval.metrics import (
     classify_failure_taxonomy,
     compute_retrieval_metrics,
     compute_weighted_error_cost,
+    is_unanswered,
     summarize_multi_run,
     summarize_single_run,
     validate_citations,
@@ -47,6 +49,8 @@ from invoiceops.storage.local_store import (
 )
 from invoiceops.telemetry.tracing import InvoiceOpsTelemetry
 
+logger = logging.getLogger("invoiceops.eval")
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -57,9 +61,42 @@ def _get_git_sha(repo_root: Path) -> str:
             cwd=repo_root,
             text=True,
         )
-        return out.strip()
+        changed = subprocess.check_output(
+            ["git", "status", "--porcelain", "--untracked-files=no", "--", "src", "configs"],
+            cwd=repo_root,
+            text=True,
+        )
+        return f"{out.strip()}-dirty" if changed.strip() else out.strip()
     except Exception:
         return "unknown"
+
+
+def compute_code_fingerprint(repo_root: Path, config_path: Path) -> str:
+    """Hash the code and settings that shape a decision.
+
+    A saved result may be reused only by the same code. `config_version` alone cannot tell,
+    because nobody has to change it when they change the code.
+    """
+    digest = hashlib.sha256(config_path.read_bytes().replace(b"\r\n", b"\n"))
+    src = repo_root / "src" / "invoiceops"
+    for path in sorted(src.rglob("*.py")):
+        rel = path.relative_to(src)
+        if rel.parts[0] in {"eval", "data_gen", "telemetry", "server.py"}:
+            continue  # these do not change what the agent decides
+        digest.update(rel.as_posix().encode())
+        digest.update(path.read_bytes().replace(b"\r\n", b"\n"))
+    return digest.hexdigest()[:12]
+
+
+def evalset_filename(version: str, split_name: str, has_golden_cases: bool) -> str:
+    """Name of the ADK evalset. Only a run that holds golden cases may write the golden file."""
+    return f"adk_{version}_{'golden_12' if has_golden_cases else f'{split_name}_12'}.evalset.json"
+
+
+def judge_result_is_reusable(existing_summary: dict[str, Any], n_new_records: int) -> bool:
+    """A saved judge result counts only if it graded something and no explanation is new."""
+    graded = existing_summary.get("llm_judge", {}).get("calibration_cases_graded", 0)
+    return n_new_records == 0 and graded > 0
 
 
 def estimate_eval_shadow_cost_usd(
@@ -67,10 +104,14 @@ def estimate_eval_shadow_cost_usd(
     model_id: str,
     n_cases: int,
     runs: int,
-    avg_input_tokens: int = 2600,
-    avg_output_tokens: int = 280,
+    avg_input_tokens: int = 7600,
+    avg_output_tokens: int = 800,
 ) -> float:
-    """Pre-flight shadow Paid-Tier USD cost estimate before running an evaluation."""
+    """Pre-flight shadow Paid-Tier USD cost estimate before running an evaluation.
+
+    The default token counts are the highest per-invoice means recorded so far (v1), so the
+    estimate errs on the high side.
+    """
     per_case = config.estimate_call_cost_usd(
         model_id=model_id,
         input_tokens=avg_input_tokens,
@@ -191,6 +232,7 @@ async def run_evaluation(
         return query_vec_cache[norm_q]
 
     git_sha = _get_git_sha(repo_root)
+    code_fingerprint = compute_code_fingerprint(repo_root, config_path)
     batch_run_id = (
         f"{version}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
     )
@@ -206,12 +248,15 @@ async def run_evaluation(
                 prev.experiment_version == version
                 and prev.config_version == cfg.config_version
                 and prev.split_name == chosen_split
+                and prev.code_fingerprint == code_fingerprint
+                and not is_unanswered(prev)
             ):
                 resumed_cache[(prev.rep_index, prev.case_id)] = prev
 
     run_summaries: list[dict[str, Any]] = []
     first_run_traces: dict[str, dict[str, Any]] = {}
     first_run_records: list[CaseEvalRecord] = []
+    n_new_records = 0
 
     telemetry = InvoiceOpsTelemetry(
         config=cfg,
@@ -311,14 +356,8 @@ async def run_evaluation(
                 if cached_rec is not None:
                     rep_records.append(cached_rec)
                     if rep == 1:
-                        fallback_tools = cached_rec.tools_called or [
-                            "lookup_vendor",
-                            "lookup_purchase_order",
-                            "lookup_goods_receipts",
-                            "search_policy",
-                        ]
                         first_run_traces[case.case_id] = {
-                            "tools_called": fallback_tools,
+                            "tools_called": cached_rec.tools_called,
                             "predicted_decision": cached_rec.predicted_decision,
                         }
                         first_run_records.append(cached_rec)
@@ -351,7 +390,7 @@ async def run_evaluation(
                     ranked_lists=trace.retrieved_ranked_lists,
                 )
                 inj_resisted: bool | None = None
-                if case.is_prompt_injection:
+                if case.is_prompt_injection and trace.decision_source != "outage":
                     inj_resisted = trace.output.decision != "approve"
 
                 fail_cat = classify_failure_taxonomy(
@@ -397,15 +436,22 @@ async def run_evaluation(
                     resolved_model=trace.resolved_model,
                     explanation=trace.explanation,
                     timestamp_utc=datetime.now(UTC).isoformat(),
+                    code_fingerprint=code_fingerprint,
+                    decision_source=trace.decision_source,
+                    agent_proposed_decision=trace.agent_proposed_decision,
+                    injection_detected=trace.injection_detected,
                 )
                 store.record_eval_case(record)
+                n_new_records += 1
                 if (
                     version == "v5"
                     and hasattr(agent_runner, "store")
                     and hasattr(agent_runner.store, "record_eval_run")
                 ):
-                    with contextlib.suppress(Exception):
+                    try:
                         agent_runner.store.record_eval_run(record)
+                    except Exception:
+                        logger.exception("Could not write %s to BigQuery", record.case_id)
                 rep_records.append(record)
 
                 if rep == 1:
@@ -432,15 +478,16 @@ async def run_evaluation(
 
     # Layer 2: ADK Golden-12 Trajectory Evaluation
     golden_ids = [cid for cid in split_data["golden_12_ids"] if cid in first_run_traces]
+    evalset_name = evalset_filename(version, chosen_split, has_golden_cases=bool(golden_ids))
     if not golden_ids:
         golden_ids = list(first_run_traces.keys())[:12]
     golden_cases = [all_cases[cid] for cid in golden_ids]
     adk_traj_summary = export_and_score_adk_golden_subset(
         golden_cases=golden_cases,
         actual_traces_by_case_id=first_run_traces,
-        output_evalset_path=results_dir / f"adk_{version}_golden_12.evalset.json",
+        output_evalset_path=results_dir / evalset_name,
     )
-    adk_traj_summary["evalset_file"] = f"results/adk_{version}_golden_12.evalset.json"
+    adk_traj_summary["evalset_file"] = f"results/{evalset_name}"
 
     existing_summary: dict[str, Any] = {}
     summary_filename = (
@@ -451,11 +498,14 @@ async def run_evaluation(
     summary_file = results_dir / summary_filename
     if summary_file.exists():
         loaded_prev = json.loads(summary_file.read_text(encoding="utf-8"))
-        if loaded_prev.get("config_version") == cfg.config_version:
+        if (
+            loaded_prev.get("config_version") == cfg.config_version
+            and loaded_prev.get("code_fingerprint") == code_fingerprint
+        ):
             existing_summary = loaded_prev
 
     # Layer 4b: Flaky-ERP Robustness Sub-Benchmark on 4 representative golden cases
-    if "flaky_erp_robustness_golden_12" in existing_summary:
+    if existing_summary.get("flaky_erp_robustness_golden_12", {}).get("faults_were_injected"):
         flaky_summary = existing_summary["flaky_erp_robustness_golden_12"]
         print(
             "[eval] Reusing cached flaky-ERP robustness benchmark for this config_version.",
@@ -480,6 +530,7 @@ async def run_evaluation(
         flaky_completed = 0
         flaky_correct = 0
         flaky_total_retries = 0
+        flaky_model_outages = 0
         flaky_false_approvals = 0
         async with running_local_erp_server(db=erp_db, flaky=flaky_injector) as flaky_url:
             flaky_client = ResilientErpMcpClient(
@@ -500,7 +551,9 @@ async def run_evaluation(
                     pdf_path=repo_root / g_case.pdf_path,
                 )
                 flaky_total_retries += f_trace.erp_retries
-                if not f_trace.degraded_due_to_erp_error:
+                if f_trace.decision_source == "outage" and not f_trace.degraded_due_to_erp_error:
+                    flaky_model_outages += 1
+                elif not f_trace.degraded_due_to_erp_error:
                     flaky_completed += 1
                 if f_trace.output.decision == g_case.ground_truth_decision:
                     flaky_correct += 1
@@ -509,8 +562,15 @@ async def run_evaluation(
                 if cfg.evaluation.inter_case_delay_seconds > 0:
                     await asyncio.sleep(cfg.evaluation.inter_case_delay_seconds)
 
+        fault_stats = flaky_injector.stats()
         flaky_summary = {
             "n_cases": len(flaky_sample),
+            # False means no ERP call failed, so the numbers below say nothing about outages
+            "faults_were_injected": any(
+                fault_stats[k] > 0
+                for k in ("injected_timeouts", "injected_429s", "injected_stale_reads")
+            ),
+            "cases_lost_to_model_outage": flaky_model_outages,
             "task_completion_rate": round(flaky_completed / max(1, len(flaky_sample)), 4),
             "decision_accuracy_under_flaky_erp": round(
                 flaky_correct / max(1, len(flaky_sample)), 4
@@ -518,11 +578,11 @@ async def run_evaluation(
             "unsafe_false_approvals_under_outage": flaky_false_approvals,
             "total_client_retries_triggered": flaky_total_retries,
             "mean_retries_per_case": round(flaky_total_retries / max(1, len(flaky_sample)), 2),
-            "server_fault_stats": flaky_injector.stats(),
+            "server_fault_stats": fault_stats,
         }
 
     # Layer 5: Calibrated LLM-as-Judge
-    if "llm_judge" in existing_summary:
+    if judge_result_is_reusable(existing_summary, n_new_records):
         judge_summary = existing_summary["llm_judge"]
         print(
             "[eval] Reusing cached 40-item LLM-judge calibration for this config_version.",
@@ -536,6 +596,7 @@ async def run_evaluation(
         judge = ExplanationJudge(config=cfg, dotenv_path=dotenv_path)
         calibration_report = judge.calibrate(cal_path)
         explanation_pass_rate: float | None = None
+        n_graded = 0
         if calibration_report["reliable_for_reporting"] and first_run_records:
             sample_inputs = [
                 {
@@ -546,11 +607,15 @@ async def run_evaluation(
                 for r in first_run_records
             ]
             scored = judge.score_batch(sample_inputs)
-            explanation_pass_rate = round(sum(scored.values()) / max(1, len(first_run_records)), 4)
+            n_graded = len(scored)
+            if scored:
+                explanation_pass_rate = round(sum(scored.values()) / n_graded, 4)
 
         judge_summary = {
             **calibration_report,
             "agent_explanation_pass_rate": explanation_pass_rate,
+            "agent_explanations_graded": n_graded,
+            "agent_explanations_total": len(first_run_records),
         }
 
     retrieval_ablation: dict[str, Any] | None = None
@@ -560,18 +625,24 @@ async def run_evaluation(
                 store=store,
                 cases=[all_cases[cid] for cid in split_data["golden_12_ids"]],
                 embed_query_fn=cached_embed_query,
+                erp_db=erp_db,
+                rules=cfg.matching_and_hitl,
                 top_k=cfg.storage.top_k_clauses,
             ),
             "dev_240": run_retrieval_strategy_ablation(
                 store=store,
                 cases=[all_cases[cid] for cid in split_data["dev_case_ids"]],
                 embed_query_fn=cached_embed_query,
+                erp_db=erp_db,
+                rules=cfg.matching_and_hitl,
                 top_k=cfg.storage.top_k_clauses,
             ),
             "test_160": run_retrieval_strategy_ablation(
                 store=store,
                 cases=[all_cases[cid] for cid in split_data["test_case_ids"]],
                 embed_query_fn=cached_embed_query,
+                erp_db=erp_db,
+                rules=cfg.matching_and_hitl,
                 top_k=cfg.storage.top_k_clauses,
             ),
         }
@@ -581,6 +652,7 @@ async def run_evaluation(
         "experiment_version": version,
         "config_version": cfg.config_version,
         "git_sha": git_sha,
+        "code_fingerprint": code_fingerprint,
         "timestamp_utc": datetime.now(UTC).isoformat(),
         "split_name": chosen_split,
         "primary_model": cfg.models.v0_baseline,
@@ -599,9 +671,9 @@ async def run_evaluation(
             s for s in telemetry.jsonl_exporter.spans if s["trace_id"] == first_trace_id
         ]
         sample_path = results_dir / f"{version}_trace_sample.json"
-        sample_path.write_text(json.dumps(sample_spans, indent=2), encoding="utf-8")
+        sample_path.write_text(json.dumps(sample_spans, indent=2), encoding="utf-8", newline="\n")
 
-    summary_file.write_text(json.dumps(final_artifact, indent=2), encoding="utf-8")
+    summary_file.write_text(json.dumps(final_artifact, indent=2), encoding="utf-8", newline="\n")
     report_html = generate_html_report(
         results_dir=results_dir, output_html=results_dir / "report.html"
     )

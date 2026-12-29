@@ -31,7 +31,15 @@ FailureCategory = Literal[
     "tool_erp_failure",
     "policy_version_error",
     "injection_success",
+    "model_unavailable",
+    "decision_parse_error",
 ]
+# Who produced the final decision:
+#   agent              the orchestrator's own proposal stood
+#   safety_gate        code replaced or stopped the proposal
+#   extraction_failed  the invoice could not be read, so nothing was decided
+#   outage             the model, ERP or policy search was unavailable, so nothing was decided
+DecisionSource = Literal["agent", "safety_gate", "extraction_failed", "outage"]
 
 
 class EvidenceItem(BaseModel):
@@ -185,6 +193,10 @@ class AgentTraceSummary(BaseModel):
     output_tokens: int = 0
     estimated_cost_usd: float = 0.0
     degraded_due_to_erp_error: bool = False
+    decision_source: DecisionSource = "agent"
+    agent_proposed_decision: DecisionType | None = None
+    injection_detected: bool | None = None
+    critic_status: Literal["not_run", "accepted", "sent_back", "unavailable"] = "not_run"
 
 
 class CaseEvalRecord(BaseModel):
@@ -222,3 +234,8 @@ class CaseEvalRecord(BaseModel):
     resolved_model: str
     explanation: str = ""
     timestamp_utc: str
+    # Added in p1.1.0. Records written before that keep the defaults, meaning "not recorded".
+    code_fingerprint: str = ""
+    decision_source: DecisionSource | None = None
+    agent_proposed_decision: DecisionType | None = None
+    injection_detected: bool | None = None

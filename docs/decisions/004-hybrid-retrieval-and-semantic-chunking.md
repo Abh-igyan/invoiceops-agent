@@ -4,6 +4,14 @@
 - **Date:** 2026-11-18
 - **Phase:** P3 (`v2` Retrieval Experiment — `EXP-002`)
 
+> **Update, 2026-12-29.** The hybrid ranking of section 2.3 was chosen on an unfair comparison: only its query
+> held the IDs of the correct clauses. In a fair one it was **worse** than plain vector search with the active
+> filter (Recall@5 of 0.84 against 1.00). Its weights are now 0.90 / 0.05 / 0.05, which removes the damage but
+> brings no measurable gain. Sections 2.1 and 2.2, whole clauses and the active filter, hold up. Clause IDs are
+> no longer added to the query. The end-to-end gain of `v2` over `v1` is 34/36 to 36/36 once our parser bug is
+> removed. Figures: [EXP-002](../experiments/EXP-002.md). The BigQuery store used vector search only; it now
+> ranks with the same score as the local store.
+
 ---
 
 ## 1. Context

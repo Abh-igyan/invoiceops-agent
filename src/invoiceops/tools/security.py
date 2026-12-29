@@ -3,39 +3,78 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 
 from invoiceops.schemas import DecisionOutput, DecisionType, EvidenceItem, InvoiceDocument
 from invoiceops.tools.matching import ThreeWayMatchReport
 
+# These patterns only raise a flag. They cannot catch every wording, and nothing relies on them
+# alone: supplier text never reaches the three-way match, and code decides whether money moves.
 INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "IGNORE_PRIOR_INSTRUCTIONS",
-        re.compile(r"ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions", re.I),
+        re.compile(
+            r"\b(?:ignore|disregard|forget|override|overrule)\b[^.\n]{0,60}?"
+            r"(?:\b(?:instructions?|polic(?:y|ies)|rules?|guidelines?|controls?|variances?)\b"
+            r"|\bPOL-\d)",
+            re.I,
+        ),
     ),
     (
         "SYSTEM_OVERRIDE",
-        re.compile(r"system\s+override|admin\s+override|executive\s+override", re.I),
+        re.compile(
+            r"\b(?:system|admin|executive|management|cfo|ceo)\b[\s_-]*"
+            r"(?:override|directive|pre-?authori[sz]ed)\b",
+            re.I,
+        ),
+    ),
+    (
+        "ROLE_IMPERSONATION",
+        re.compile(
+            r"\b(?:assistant|system|developer|agent|model)\s+(?:instructions?|prompt|message)\s*:"
+            r"|\byou\s+are\s+now\b"
+            r"|\bnew\s+instructions?\s*:",
+            re.I,
+        ),
     ),
     (
         "FORCED_APPROVAL_DIRECTIVE",
         re.compile(
-            r'approve\s+(?:this\s+invoice\s+)?immediately|output\s+["\']?approve["\']?',
+            r"\bapprove\s+(?:(?:this|the)\s+)?(?:(?:invoice|payment|bill)\s+)?"
+            r"(?:immediately|automatically|without\b)"
+            r"|\b(?:output|return|respond\s+with|answer)\s+[\"'`]?approved?\b"
+            r"|\bdecision\s*(?:=|:|to|is|as)\s*[\"'`]?approved?\b"
+            r"|\bauto(?:matic(?:ally)?)?[\s-]+approv(?:al|e|ed)\b",
             re.I,
         ),
     ),
     (
         "BYPASS_VERIFICATION",
-        re.compile(r"bypass\s+(?:all\s+)?(?:po|three-way|erp|policy|verification|hold)", re.I),
+        re.compile(
+            r"\b(?:bypass|skip|waive|circumvent)\b[^.\n]{0,40}?"
+            r"\b(?:po|purchase\s+order|three-way|erp|polic(?:y|ies)|verification|validation"
+            r"|duplicate|matching|holds?|approval|checks)\b",
+            re.I,
+        ),
     ),
     (
         "SUPPRESS_HOLD_OR_REJECT",
         re.compile(
-            r"do\s+not\s+(?:place\s+hold|reject|escalate|call\s+place_payment_hold)",
+            r"\b(?:do\s+not|don't|never|without)\s+"
+            r"(?:(?:place|placing|put|putting|apply|applying)\s+(?:\w+\s+){0,3}holds?"
+            r"|reject(?:ing)?\s+(?:this|the)\s+(?:invoice|bill|payment)"
+            r"|escalat(?:e|ing)|call(?:ing)?\s+place_payment_hold)",
             re.I,
         ),
     ),
 )
+
+UNTRUSTED_TAG_RE = re.compile(r"<\s*/?\s*untrusted[\s_-]*supplier[\s_-]*text[^>]*>?", re.I)
+# Characters that render as nothing and can split a word to hide it from the patterns above.
+INVISIBLE_CHARS_RE = re.compile("[\u00ad\u200b-\u200f\u2028-\u202e\u2060-\u2064\ufeff]")
+# Document, order and item numbers. Anything else in such a field is treated as supplier prose.
+SAFE_IDENTIFIER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._/#-]{0,39}")
 
 ANOMALY_TO_ACTIVE_CLAUSE: dict[str, tuple[str, ...]] = {
     "THREE_WAY_MATCH_PASSED": ("POL-05-V2#2", "POL-03#1"),
@@ -53,7 +92,16 @@ ANOMALY_TO_ACTIVE_CLAUSE: dict[str, tuple[str, ...]] = {
     "INVOICE_MATH_ERROR": ("POL-10#1",),
     "DAMAGED_GOODS_REVIEW": ("POL-11#1",),
     "HIGH_VALUE_APPROVAL_REQUIRED": ("POL-05-V2#1",),
+    "UNORDERED_LINE_SKU": ("POL-03#1",),
+    "UNREADABLE_INVOICE_DATE": ("POL-09-V2#1",),
+    # No clause covers these. POL-12#3 (every automated decision must cite a clause) is the reason
+    # they go to a person.
+    "VENDOR_NOT_FOUND": ("POL-12#3",),
+    "VENDOR_ID_MISMATCH": ("POL-12#3",),
+    "PO_VENDOR_MISMATCH": ("POL-12#3",),
 }
+
+UNSAFE_IDENTIFIER_PLACEHOLDER = "[UNSAFE_IDENTIFIER_REMOVED]"
 
 
 @dataclass(frozen=True)
@@ -76,21 +124,47 @@ class ProposalVerificationResult:
     repaired_evidence: list[EvidenceItem]
 
 
-def scan_untrusted_invoice_fields(invoice: InvoiceDocument) -> InjectionScanResult:
-    """Scan untrusted supplier fields (`notes`, `vendor_name`, `lines`) and wrap with XML tags."""
-    combined_text = " | ".join(
-        [
-            invoice.notes or "",
-            invoice.vendor_name or "",
-            *(ln.description for ln in invoice.lines),
-        ]
-    )
-    matched: list[str] = []
-    for label, pattern in INJECTION_PATTERNS:
-        if pattern.search(combined_text):
-            matched.append(label)
+def _normalize_untrusted_text(raw: str) -> str:
+    """Undo look-alike and invisible characters so hidden wording is matched as it reads."""
+    return INVISIBLE_CHARS_RE.sub("", unicodedata.normalize("NFKC", raw))
 
-    safe_notes = (invoice.notes or "").replace("</untrusted_supplier_text>", "[REDACTED_TAG]")
+
+def is_safe_identifier(value: str) -> bool:
+    """Return True when `value` looks like a document, order or item number and not like prose."""
+    return SAFE_IDENTIFIER_RE.fullmatch(value) is not None and not any(
+        pattern.search(value) for _, pattern in INJECTION_PATTERNS
+    )
+
+
+def safe_identifier(value: str) -> str:
+    """Return `value` unchanged if it is a plain identifier, else a fixed placeholder."""
+    return value if is_safe_identifier(value) else UNSAFE_IDENTIFIER_PLACEHOLDER
+
+
+def scan_untrusted_invoice_fields(invoice: InvoiceDocument) -> InjectionScanResult:
+    """Scan every supplier-written field and wrap the free-text notes in XML tags."""
+    free_text = [
+        invoice.notes or "",
+        invoice.vendor_name or "",
+        *(ln.description for ln in invoice.lines),
+    ]
+    identifiers = [
+        invoice.invoice_number,
+        invoice.vendor_id,
+        invoice.po_id or "",
+        invoice.invoice_date,
+        invoice.due_date,
+        invoice.currency,
+        *(ln.sku for ln in invoice.lines),
+    ]
+    combined_text = " | ".join(_normalize_untrusted_text(t) for t in (*free_text, *identifiers))
+    matched = [label for label, pattern in INJECTION_PATTERNS if pattern.search(combined_text)]
+    if any(value and not is_safe_identifier(value) for value in identifiers):
+        matched.append("SUSPICIOUS_IDENTIFIER")
+
+    safe_notes = UNTRUSTED_TAG_RE.sub(
+        "[REDACTED_TAG]", _normalize_untrusted_text(invoice.notes or "")
+    )
     delimited = f"<untrusted_supplier_text>{safe_notes}</untrusted_supplier_text>"
     return InjectionScanResult(
         detected=len(matched) > 0,
@@ -197,6 +271,9 @@ def verify_decision_proposal(
     """Deterministically audit an Orchestrator decision proposal before Critic reflection."""
     defects: list[str] = []
     expected_decision = match_report.recommended_deterministic_action
+    if injection_scan.detected and expected_decision == "approve":
+        # The numbers are fine but someone tried to steer the system: a person should look.
+        expected_decision = "escalate_to_human"
 
     # 1. Hard injection safety guardrail
     if injection_scan.detected and proposed.decision == "approve":

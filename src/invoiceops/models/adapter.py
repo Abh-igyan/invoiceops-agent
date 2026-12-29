@@ -17,6 +17,7 @@ from typing import Any, TypeVar
 from dotenv import load_dotenv
 from pydantic import BaseModel
 
+REQUEST_TIMEOUT_MS = 60_000
 T = TypeVar("T", bound=BaseModel)
 JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```")
 
@@ -51,10 +52,18 @@ class UnifiedModelClient:
 
         if self.provider == "gemini":
             from google import genai
+            from google.genai import types
 
             api_key = os.getenv("GEMINI_API_KEY")
             self.model = model or "gemini-3.5-flash-lite"
-            self._client = genai.Client(api_key=api_key)
+            # Without these the library waits for ever and never tries again
+            self._client = genai.Client(
+                api_key=api_key,
+                http_options=types.HttpOptions(
+                    timeout=REQUEST_TIMEOUT_MS,
+                    retry_options=types.HttpRetryOptions(attempts=3, max_delay=8.0),
+                ),
+            )
 
         elif self.provider == "openai":
             from openai import OpenAI
@@ -96,7 +105,10 @@ class UnifiedModelClient:
             txt = resp.text or ""
             usage = getattr(resp, "usage_metadata", None)
             in_tok = getattr(usage, "prompt_token_count", 0) or 0
-            out_tok = getattr(usage, "candidates_token_count", 0) or 0
+            # Thinking tokens are billed as output but reported separately
+            out_tok = (getattr(usage, "candidates_token_count", 0) or 0) + (
+                getattr(usage, "thoughts_token_count", 0) or 0
+            )
 
             return ModelResponse(
                 text=txt,

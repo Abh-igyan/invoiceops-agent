@@ -10,7 +10,7 @@ import socket
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any
 from urllib.parse import urlsplit
@@ -108,6 +108,14 @@ class ResilientErpMcpClient:
         if self.mcp_url and not self.mcp_url.endswith("/"):
             self.mcp_url = f"{self.mcp_url}/"
 
+    def for_request(self) -> ResilientErpMcpClient:
+        """Return a client with its own per-case counters that shares this circuit breaker.
+
+        Requests served at the same time must not add to each other's counters, but they should
+        all learn from the same record of ERP failures.
+        """
+        return replace(self, case_tool_calls=0, case_retries=0, tools_invoked=[])
+
     def reset_case_telemetry(self) -> None:
         """Clear per-case counters prior to evaluating a new invoice."""
         self.case_tool_calls = 0
@@ -134,7 +142,9 @@ class ResilientErpMcpClient:
                     self._invoke_once(tool_name=tool_name, arguments=arguments),
                     timeout=self.timeout_seconds,
                 )
-                if payload.get("stale_replica") is True and attempt + 1 < total_attempts:
+                if payload.get("stale_replica") is True:
+                    # Also on the last attempt: a stale read says "no goods received", which the
+                    # rules would treat as a real quantity mismatch.
                     last_exc = ErpUnavailableError("Stale ERP replica read detected")
                     continue
 
@@ -192,11 +202,14 @@ class ResilientErpMcpClient:
                 await session.initialize()
                 result = await session.call_tool(tool_name, arguments=arguments)
 
-        if getattr(result, "isError", False):
+        # MCP SDK 2.x uses snake_case attributes; 1.x used camelCase.
+        if getattr(result, "is_error", getattr(result, "isError", False)):
             text_err = _extract_text(result)
             raise ErpUnavailableError(f"MCP tool returned error: {text_err}")
 
-        structured = getattr(result, "structuredContent", None)
+        structured = getattr(
+            result, "structured_content", getattr(result, "structuredContent", None)
+        )
         if isinstance(structured, dict):
             # MCP 2.x wraps dict return values directly or under 'result'
             if "result" in structured and isinstance(structured["result"], dict):
@@ -233,11 +246,13 @@ class ResilientErpMcpClient:
         self,
         vendor_id: str,
         invoice_number: str,
+        po_id: str | None = None,
+        total_amount: float | None = None,
     ) -> dict[str, Any]:
-        return await self.call_tool(
-            "check_invoice_history",
-            {"vendor_id": vendor_id, "invoice_number": invoice_number},
-        )
+        arguments: dict[str, Any] = {"vendor_id": vendor_id, "invoice_number": invoice_number}
+        if po_id is not None and total_amount is not None:
+            arguments.update(po_id=po_id, total_amount=total_amount)
+        return await self.call_tool("check_invoice_history", arguments)
 
     async def place_payment_hold(
         self,

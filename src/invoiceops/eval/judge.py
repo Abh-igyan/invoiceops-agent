@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,9 @@ from google.genai import types
 
 from invoiceops.config import AppConfig, load_runtime_secrets
 
+logger = logging.getLogger(__name__)
+
+JUDGE_TIMEOUT_MS = 60_000
 JSON_ARRAY_RE = re.compile(r"\[.*\]", re.DOTALL)
 
 JUDGE_SYSTEM_PROMPT = """You are a strict Accounts Payable Audit Explanation Judge.
@@ -44,17 +48,29 @@ def compute_cohens_kappa(y_true: list[int], y_pred: list[int]) -> tuple[float, f
 
 
 class ExplanationJudge:
-    """Evaluates free-text audit explanations and calibrates against human rubric labels."""
+    """Grades audit explanations, after a check against 40 examples with known labels.
+
+    The labels in `human_rubric_pass` were written by the data generator, not by a person.
+    """
 
     def __init__(self, config: AppConfig, dotenv_path: Path | None = None) -> None:
         self.config = config
         secrets = load_runtime_secrets(dotenv_path)
         key = secrets.gemini_api_key.get_secret_value() if secrets.gemini_api_key else None
-        self._client = genai.Client(api_key=key)
-        self._models = [config.models.llm_judge, *config.models.fallback_chain]
+        self._client = genai.Client(
+            api_key=key,
+            http_options=types.HttpOptions(
+                timeout=JUDGE_TIMEOUT_MS,
+                retry_options=types.HttpRetryOptions(attempts=3, max_delay=8.0),
+            ),
+        )
+        self._models = list(dict.fromkeys([config.models.llm_judge, *config.models.fallback_chain]))
 
     def score_batch(self, items: list[dict[str, str]]) -> dict[str, int]:
-        """Grade a list of `{"id": ..., "candidate_explanation": ...}` items in batches of 20."""
+        """Grade a list of `{"id": ..., "candidate_explanation": ...}` items in batches of 20.
+
+        Items the judge did not grade are missing from the result; they are not failures.
+        """
         scores: dict[str, int] = {}
         batch_size = 20
         for start in range(0, len(items), batch_size):
@@ -62,14 +78,15 @@ class ExplanationJudge:
             prompt = json.dumps(chunk, ensure_ascii=True)
             parsed = self._call_judge_json(prompt)
             for entry in parsed:
-                item_id = str(entry.get("id", ""))
-                val = 1 if int(entry.get("score", 0)) == 1 else 0
-                if item_id:
-                    scores[item_id] = val
+                # An entry without a usable id and score was not graded
+                if not isinstance(entry, dict) or str(entry.get("score")) not in {"0", "1"}:
+                    continue
+                if entry.get("id"):
+                    scores[str(entry["id"])] = int(entry["score"])
         return scores
 
     def calibrate(self, calibration_path: Path) -> dict[str, Any]:
-        """Run judge on the 40-item hand-labeled set and report agreement & Cohen's Kappa."""
+        """Run judge on the 40 labelled examples and report agreement & Cohen's Kappa."""
         raw_items: list[dict[str, Any]] = json.loads(calibration_path.read_text(encoding="utf-8"))
         judge_inputs = [
             {
@@ -80,12 +97,19 @@ class ExplanationJudge:
             for item in raw_items
         ]
         pred_map = self.score_batch(judge_inputs)
-        y_true = [int(item["human_rubric_pass"]) for item in raw_items]
-        y_pred = [int(pred_map.get(item["calibration_id"], 0)) for item in raw_items]
-        agreement, kappa = compute_cohens_kappa(y_true, y_pred)
-        reliable = kappa >= self.config.evaluation.judge_min_kappa_threshold
+        graded = [item for item in raw_items if item["calibration_id"] in pred_map]
+        y_true = [int(item["human_rubric_pass"]) for item in graded]
+        y_pred = [pred_map[item["calibration_id"]] for item in graded]
+        # Nothing graded means "not measured", which is not an agreement of zero
+        agreement, kappa = compute_cohens_kappa(y_true, y_pred) if graded else (None, None)
+        reliable = (
+            len(graded) == len(raw_items)
+            and kappa is not None
+            and kappa >= self.config.evaluation.judge_min_kappa_threshold
+        )
         return {
             "calibration_cases": len(raw_items),
+            "calibration_cases_graded": len(graded),
             "raw_agreement": agreement,
             "cohens_kappa": kappa,
             "min_kappa_threshold": self.config.evaluation.judge_min_kappa_threshold,
@@ -109,6 +133,8 @@ class ExplanationJudge:
                 payload = json.loads(match.group(0) if match else txt)
                 if isinstance(payload, list):
                     return payload
-            except Exception:
-                continue
+            except Exception as exc:
+                logger.warning(
+                    "Judge failed on %s: %s: %s", model_id, type(exc).__name__, str(exc)[:200]
+                )
         return []

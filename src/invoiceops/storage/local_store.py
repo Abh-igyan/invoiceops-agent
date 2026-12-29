@@ -8,7 +8,7 @@ import math
 import re
 import sqlite3
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -260,14 +260,69 @@ def _compute_topic_rerank_scores(
     return scores
 
 
+# Cosine similarities lie close together, while word scores are stretched to reach 1.0. With the
+# first weights (0.50, 0.25, 0.25) common words such as "price" or "policy" therefore outvoted the
+# meaning, and Recall@5 was worse than without them. Here they only settle near ties.
+VECTOR_WEIGHT = 0.90
+LEXICAL_WEIGHT = 0.05
+TOPIC_WEIGHT = 0.05
+
+
+def rank_hybrid(
+    candidates: list[RetrievedChunk],
+    query_text: str,
+    top_k: int,
+    vector_weight: float = VECTOR_WEIGHT,
+    lexical_weight: float = LEXICAL_WEIGHT,
+    rerank_weight: float = TOPIC_WEIGHT,
+) -> list[RetrievedChunk]:
+    """Rank clauses by a weighted sum of cosine similarity, BM25 and topic match.
+
+    `score` on each candidate must be its cosine similarity. Shared by both stores, so SQLite and
+    BigQuery rank the same way.
+    """
+    if not candidates:
+        return []
+    vec_sims = np.clip(np.asarray([c.score for c in candidates], dtype=np.float32), 0.0, 1.0)
+    bm25_scores = _compute_bm25_scores(
+        query_text=query_text, doc_texts=[c.text for c in candidates]
+    )
+    topic_scores = _compute_topic_rerank_scores(
+        query_text=query_text,
+        topics=[c.topic for c in candidates],
+        clause_ids=[c.clause_ids[0] for c in candidates],
+    )
+    combined = (
+        (vector_weight * vec_sims) + (lexical_weight * bm25_scores) + (rerank_weight * topic_scores)
+    )
+    order = np.argsort(-combined, kind="stable")[:top_k]
+    return [replace(candidates[int(i)], score=round(float(combined[int(i)]), 4)) for i in order]
+
+
+# Together at most about 45 s, so that a search still fits into one agent turn (60 s). The service
+# refuses limits under 10 s.
+EMBED_TIMEOUT_MS = 12_000
+EMBED_ATTEMPTS = 3
+
+
 class GeminiEmbedder:
-    """Thin wrapper around `google-genai` `embed_content` using configured embedding model."""
+    """Thin wrapper around `google-genai` `embed_content` using configured embedding model.
+
+    The library makes one attempt with no time limit unless told otherwise, so a single dropped
+    connection would send an invoice to a person or stop an evaluation.
+    """
 
     def __init__(self, config: AppConfig, dotenv_path: Path | None = None) -> None:
         self.model_id = config.models.embedding
         secrets = load_runtime_secrets(dotenv_path)
         api_key = secrets.gemini_api_key.get_secret_value() if secrets.gemini_api_key else None
-        self._client = genai.Client(api_key=api_key)
+        self._client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(
+                timeout=EMBED_TIMEOUT_MS,
+                retry_options=types.HttpRetryOptions(attempts=EMBED_ATTEMPTS, max_delay=4.0),
+            ),
+        )
 
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         """Embed a list of strings in bounded batches using explicit `types.Content` items.
@@ -284,8 +339,8 @@ class GeminiEmbedder:
                 for t in texts[start : start + batch_size]
             ]
             resp = self._client.models.embed_content(model=self.model_id, contents=batch)
-            if not resp.embeddings:
-                msg = "Embedding API returned empty embeddings list"
+            if len(resp.embeddings or []) != len(batch):
+                msg = f"Asked for {len(batch)} embeddings, got {len(resp.embeddings or [])}"
                 raise RuntimeError(msg)
             for emb in resp.embeddings:
                 if not emb.values:
@@ -604,9 +659,9 @@ class LocalSqliteStore:
         query_text: str,
         top_k: int = 5,
         active_only: bool = True,
-        vector_weight: float = 0.50,
-        lexical_weight: float = 0.25,
-        rerank_weight: float = 0.25,
+        vector_weight: float = VECTOR_WEIGHT,
+        lexical_weight: float = LEXICAL_WEIGHT,
+        rerank_weight: float = TOPIC_WEIGHT,
     ) -> list[RetrievedChunk]:
         """Hybrid search combining dense cosine similarity, Okapi BM25, metadata filter & reranker.
 
@@ -637,42 +692,29 @@ class LocalSqliteStore:
             mat = np.asarray([json.loads(r[7]) for r in rows], dtype=np.float32)
             norms = np.linalg.norm(mat, axis=1, keepdims=True)
             norms[norms == 0.0] = 1.0
-            vec_sims = np.clip((mat / norms) @ q, 0.0, 1.0)
+            vec_sims = (mat / norms) @ q
 
-        doc_texts = [r[6] for r in rows]
-        topics = [r[4] for r in rows]
-        clause_ids = [r[1] for r in rows]
-
-        bm25_scores = _compute_bm25_scores(query_text=query_text, doc_texts=doc_texts)
-        rerank_scores = _compute_topic_rerank_scores(
-            query_text=query_text,
-            topics=topics,
-            clause_ids=clause_ids,
-        )
-
-        combined = (
-            (vector_weight * vec_sims)
-            + (lexical_weight * bm25_scores)
-            + (rerank_weight * rerank_scores)
-        )
-        top_indices = np.argsort(-combined)[:top_k]
-
-        results: list[RetrievedChunk] = []
-        for idx in top_indices:
-            row = rows[int(idx)]
-            results.append(
-                RetrievedChunk(
-                    chunk_id=row[0],
-                    doc_id=row[2],
-                    score=round(float(combined[int(idx)]), 4),
-                    clause_ids=[row[1]],
-                    text=row[6],
-                    status=row[3],
-                    topic=row[4],
-                    version=row[5],
-                )
+        candidates = [
+            RetrievedChunk(
+                chunk_id=row[0],
+                doc_id=row[2],
+                score=float(sim),
+                clause_ids=[row[1]],
+                text=row[6],
+                status=row[3],
+                topic=row[4],
+                version=row[5],
             )
-        return results
+            for row, sim in zip(rows, vec_sims, strict=True)
+        ]
+        return rank_hybrid(
+            candidates,
+            query_text=query_text,
+            top_k=top_k,
+            vector_weight=vector_weight,
+            lexical_weight=lexical_weight,
+            rerank_weight=rerank_weight,
+        )
 
     def get_active_clause_ids(self) -> set[str]:
         """Return all active policy clause IDs currently indexed in `policy_chunks_v2`."""

@@ -34,6 +34,7 @@ class TestUnifiedModelClient:
         mock_resp.text = "Approved match"
         mock_resp.usage_metadata.prompt_token_count = 150
         mock_resp.usage_metadata.candidates_token_count = 25
+        mock_resp.usage_metadata.thoughts_token_count = 7
         mock_client.models.generate_content.return_value = mock_resp
 
         client = UnifiedModelClient(provider="gemini", model="gemini-3.5-flash-lite")
@@ -41,7 +42,7 @@ class TestUnifiedModelClient:
 
         assert resp.text == "Approved match"
         assert resp.input_tokens == 150
-        assert resp.output_tokens == 25
+        assert resp.output_tokens == 32  # 25 visible + 7 thinking tokens
         assert resp.provider == "gemini"
         assert resp.model == "gemini-3.5-flash-lite"
         assert resp.latency_ms > 0

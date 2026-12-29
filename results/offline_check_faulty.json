@@ -1,0 +1,16 @@
+{
+  "config_version": "p1.1.0",
+  "n_cases": 400,
+  "seed": 2,
+  "server_faults": {
+    "enabled": true,
+    "total_calls": 2094,
+    "injected_timeouts": 230,
+    "injected_429s": 318,
+    "injected_stale_reads": 33
+  },
+  "client_retries": 570,
+  "decided_correctly": 389,
+  "sent_to_a_person": 11,
+  "wrong": []
+}

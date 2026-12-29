@@ -3,7 +3,7 @@
 # Model IDs and token prices verified against https://aistudio.google.com/docs/models
 # and https://aistudio.google.com/docs/pricing on 2026-11-17.
 
-config_version: "p1.0.0"
+config_version: "p1.1.0"
 project_name: "invoiceops-agent"
 
 platform:
@@ -37,9 +37,16 @@ models:
   embedding: "gemini-embedding-2"
   embedding_text_fallback: "gemini-embedding-001"
   paid_frontier_reference: "gemini-4-argon"
+  # Tried in order after an agent's own model. It holds both main models, because each is the
+  # preferred model of some agents: in the p1.0.0 test run, extraction gave up on 5 invoices
+  # without ever trying gemini-3.5-flash-lite, which was working.
   fallback_chain:
+    - "gemini-3.5-flash-lite"
     - "gemini-3.1-flash-lite"
     - "gemini-3-flash-preview"
+  # A call that hangs must not hold an invoice for ever. In the p1.0.0 traces 95 % of the
+  # successful turns took under 42 s, but one took 719 s because nothing stopped it.
+  agent_turn_timeout_seconds: 60
 
   generation_defaults:
     temperature: 0.0

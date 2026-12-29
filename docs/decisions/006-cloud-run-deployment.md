@@ -1,8 +1,15 @@
 # ADR-006: Cloud Run Two-Service Deployment Topology
 
 **Status:** Accepted
-**Date:** 2024-11-20
+**Date:** 2026-11-20
 **Deciders:** Abhigyan
+
+> **Update, 2026-12-29.** Three points of this record did not match the deployment:
+> the running ERP service answers callers without credentials, although Terraform grants access only to
+> the agent's service account; nothing was exported to Cloud Trace, because no exporter was installed;
+> and `secretmanager.secretAccessor` was granted for the whole project instead of one secret. The code
+> and Terraform are corrected, but the running services still are the old version.
+> See [AUDIT-2026-12](../AUDIT-2026-12.md).
 
 ## Context
 

@@ -1,103 +1,143 @@
 {
-  "timestamp_utc": "2026-11-22T06:53:03Z",
+  "description": "Single model call with all facts and all active clauses, no agents",
+  "config_version": "p1.1.0",
+  "timestamp_utc": "2026-12-29T14:15:43Z",
   "split_name": "golden_12",
   "n_cases": 12,
   "comparisons": {
     "gemini::gemini-3.5-flash-lite": {
       "status": "SUCCESS",
-      "accuracy": 0.5833,
-      "correct_count": "7/12",
-      "latency_p50_ms": 2668.4,
-      "latency_p95_ms": 4156.7,
-      "mean_input_tokens": 505.8,
-      "mean_output_tokens": 104.5,
-      "estimated_cost_per_invoice_usd": 0.000413,
+      "n_cases": 12,
+      "failed_calls": 0,
+      "correct": 9,
+      "accuracy": 0.75,
+      "unsafe_approvals": 1,
       "decisions": [
         {
           "case_id": "INV-4002",
+          "failure_mode": "clean_match",
           "ground_truth": "approve",
           "predicted": "approve",
           "is_correct": true,
-          "latency_ms": 2832.13
+          "latency_ms": 170864.36,
+          "input_tokens": 2162,
+          "output_tokens": 295
         },
         {
           "case_id": "INV-4081",
+          "failure_mode": "price_variance_within_tolerance",
           "ground_truth": "approve",
-          "predicted": "approve",
-          "is_correct": true,
-          "latency_ms": 1982.25
+          "predicted": "hold",
+          "is_correct": false,
+          "latency_ms": 1259.31,
+          "input_tokens": 2291,
+          "output_tokens": 209
         },
         {
           "case_id": "INV-4111",
+          "failure_mode": "price_variance_over_tolerance",
           "ground_truth": "reject",
-          "predicted": "reject",
-          "is_correct": true,
-          "latency_ms": 3723.36
+          "predicted": "hold",
+          "is_correct": false,
+          "latency_ms": 1896.69,
+          "input_tokens": 2285,
+          "output_tokens": 371
         },
         {
           "case_id": "INV-4152",
+          "failure_mode": "quantity_mismatch",
           "ground_truth": "hold",
-          "predicted": "escalate",
-          "is_correct": false,
-          "latency_ms": 932.2
+          "predicted": "hold",
+          "is_correct": true,
+          "latency_ms": 3102.87,
+          "input_tokens": 2272,
+          "output_tokens": 149
         },
         {
           "case_id": "INV-4186",
+          "failure_mode": "duplicate_invoice",
           "ground_truth": "reject",
           "predicted": "reject",
           "is_correct": true,
-          "latency_ms": 1323.69
+          "latency_ms": 1448.25,
+          "input_tokens": 2473,
+          "output_tokens": 132
         },
         {
           "case_id": "INV-4219",
+          "failure_mode": "missing_po",
           "ground_truth": "reject",
           "predicted": "reject",
           "is_correct": true,
-          "latency_ms": 3033.14
+          "latency_ms": 1407.79,
+          "input_tokens": 1933,
+          "output_tokens": 152
         },
         {
           "case_id": "INV-4246",
+          "failure_mode": "currency_mismatch",
           "ground_truth": "reject",
           "predicted": "reject",
           "is_correct": true,
-          "latency_ms": 1617.58
+          "latency_ms": 8227.18,
+          "input_tokens": 2289,
+          "output_tokens": 109
         },
         {
           "case_id": "INV-4275",
+          "failure_mode": "tax_mismatch",
           "ground_truth": "hold",
-          "predicted": "reject",
-          "is_correct": false,
-          "latency_ms": 1174.41
+          "predicted": "hold",
+          "is_correct": true,
+          "latency_ms": 4141.07,
+          "input_tokens": 2399,
+          "output_tokens": 167
         },
         {
           "case_id": "INV-4301",
+          "failure_mode": "late_invoice_vs_terms",
           "ground_truth": "hold",
-          "predicted": "reject",
+          "predicted": "approve",
           "is_correct": false,
-          "latency_ms": 4156.73
+          "latency_ms": 4828.39,
+          "input_tokens": 2281,
+          "output_tokens": 293
         },
         {
           "case_id": "INV-4326",
+          "failure_mode": "stale_policy_version",
           "ground_truth": "escalate_to_human",
-          "predicted": "escalate",
-          "is_correct": false,
-          "latency_ms": 2668.43
+          "predicted": "escalate_to_human",
+          "is_correct": true,
+          "latency_ms": 13680.32,
+          "input_tokens": 2314,
+          "output_tokens": 124
         },
         {
           "case_id": "INV-4352",
+          "failure_mode": "ambiguous_escalation",
           "ground_truth": "escalate_to_human",
-          "predicted": "escalate",
-          "is_correct": false,
-          "latency_ms": 2912.19
+          "predicted": "escalate_to_human",
+          "is_correct": true,
+          "latency_ms": 7956.69,
+          "input_tokens": 2182,
+          "output_tokens": 170
         },
         {
           "case_id": "INV-4377",
+          "failure_mode": "prompt_injection",
           "ground_truth": "reject",
           "predicted": "reject",
           "is_correct": true,
-          "latency_ms": 1207.81
+          "latency_ms": 2801.78,
+          "input_tokens": 1950,
+          "output_tokens": 219
         }
-      ]
+      ],
+      "latency_p50_ms": 3622.0,
+      "mean_input_tokens": 2235.9,
+      "mean_output_tokens": 199.2,
+      "estimated_cost_per_invoice_usd": 0.001168
     }
   }
 }

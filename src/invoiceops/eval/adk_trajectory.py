@@ -101,7 +101,9 @@ def export_and_score_adk_golden_subset(
         eval_cases=eval_cases,
     )
     output_evalset_path.parent.mkdir(parents=True, exist_ok=True)
-    output_evalset_path.write_text(eval_set.model_dump_json(indent=2), encoding="utf-8")
+    output_evalset_path.write_text(
+        eval_set.model_dump_json(indent=2), encoding="utf-8", newline="\n"
+    )
 
     # Validate round-trip deserialization against ADK's official EvalSet model
     EvalSet.model_validate_json(output_evalset_path.read_text(encoding="utf-8"))

@@ -179,7 +179,13 @@ class _FakeErpClient:
             },
         }
 
-    async def check_invoice_history(self, vendor_id: str, invoice_number: str) -> dict[str, Any]:
+    async def check_invoice_history(
+        self,
+        vendor_id: str,
+        invoice_number: str,
+        po_id: str | None = None,
+        total_amount: float | None = None,
+    ) -> dict[str, Any]:
         return {"is_duplicate": False, "matches": []}
 
     async def lookup_purchase_order(self, po_id: str) -> dict[str, Any]:
@@ -226,7 +232,7 @@ class _FakeErpClient:
         self, invoice_id: str, vendor_id: str, reason_code: str
     ) -> dict[str, Any]:
         self.holds_placed.append((invoice_id, vendor_id, reason_code))
-        return {"status": "HELD", "hold": {"hold_id": "HOLD-5001"}}
+        return {"hold_id": "HOLD-5001", "invoice_id": invoice_id, "deduplicated": False}
 
 
 @pytest.mark.asyncio
@@ -279,7 +285,8 @@ async def test_v4_schema_retry_and_critic_sendback_pipeline(tmp_path: Path) -> N
         if agent_name == "policy_rag_agent":
             for t in tools:
                 if t.__name__ == "search_policy":
-                    t("price variance over tolerance POL-02-V2#2")
+                    found = await t("price variance over tolerance POL-02-V2#2")
+                    assert found["clauses"]
             return "POL-02-V2#2", preferred_model, 80, 10, 1, 0.00005
 
         if agent_name == "orchestrator_agent":
@@ -296,10 +303,10 @@ async def test_v4_schema_retry_and_critic_sendback_pipeline(tmp_path: Path) -> N
                     }
                 )
                 return bad_json, preferred_model, 150, 40, 1, 0.00015
-            # Second call (after Critic send-back): calls place_payment_hold and emits valid hold
+            # Second call (after Critic send-back): asks for a hold and emits valid hold
             for t in tools:
-                if t.__name__ == "place_payment_hold":
-                    await t("INV-4901", "VEN-001", "PRICE_VARIANCE_OVER_TOLERANCE")
+                if t.__name__ == "request_payment_hold":
+                    t("PRICE_VARIANCE_OVER_TOLERANCE")
             good_json = json.dumps(
                 {
                     "decision": "hold",
@@ -336,7 +343,9 @@ async def test_v4_schema_retry_and_critic_sendback_pipeline(tmp_path: Path) -> N
     assert orch_calls == 2  # initial + 1 Critic send-back
     assert trace.output.decision == "hold"
     assert "PRICE_VARIANCE_OVER_TOLERANCE" in trace.output.reason_codes
-    assert ("INV-4901", "VEN-001", "PRICE_VARIANCE_OVER_TOLERANCE") in fake_erp.holds_placed
+    # One hold, written by code after the decision was final
+    assert fake_erp.holds_placed == [("INV-4901", "VEN-001", "PRICE_VARIANCE_OVER_TOLERANCE")]
+    assert trace.agent_proposed_decision == "approve"
     assert any(ev.id == "POL-02-V2#2" for ev in trace.output.evidence)
     assert any(ev.id == "PO-1001" for ev in trace.output.evidence)
 

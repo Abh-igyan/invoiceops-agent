@@ -58,6 +58,7 @@ def _base_erp_fixtures() -> tuple[dict, dict, dict, dict]:
         "found": True,
         "purchase_order": {
             "po_id": "PO-1001",
+            "vendor_id": "VEN-001",
             "status": "OPEN",
             "currency": "USD",
             "lines": [{"sku": "SKU-101", "quantity": 2, "unit_price": 400.0, "line_total": 800.0}],

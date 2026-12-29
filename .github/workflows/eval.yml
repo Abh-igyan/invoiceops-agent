@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Agent version to evaluate (v0, v1, v2, v3, v4)"
+        description: "Agent version to evaluate (v5 needs Google Cloud credentials)"
         required: true
         default: "v4"
         type: choice
@@ -41,6 +41,11 @@ jobs:
     timeout-minutes: 60
     env:
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      EVAL_VERSION: ${{ inputs.version }}
+      EVAL_SPLIT: ${{ inputs.split }}
+      EVAL_RUNS: ${{ inputs.runs }}
+      # The harness leaves the split out of the file name for golden_12 only
+      SUMMARY_FILE: results/${{ inputs.version }}${{ inputs.split != 'golden_12' && format('_{0}', inputs.split) || '' }}_summary.json
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -62,16 +67,16 @@ jobs:
       - name: Run evaluation
         run: |
           python scripts/tasks.py eval \
-            --version ${{ inputs.version }} \
-            --split ${{ inputs.split }} \
-            --runs ${{ inputs.runs }}
+            --version "$EVAL_VERSION" \
+            --split "$EVAL_SPLIT" \
+            --runs "$EVAL_RUNS"
 
       - name: Upload results
         uses: actions/upload-artifact@v4
         with:
           name: eval-results-${{ inputs.version }}-${{ inputs.split }}
           path: |
-            results/${{ inputs.version }}_summary.json
+            ${{ env.SUMMARY_FILE }}
             results/eval_runs.jsonl
             results/report.html
           retention-days: 30
@@ -79,8 +84,8 @@ jobs:
       - name: Check accuracy threshold
         run: |
           python -c "
-          import json, sys
-          with open('results/${{ inputs.version }}_summary.json') as f:
+          import json, os, sys
+          with open(os.environ['SUMMARY_FILE']) as f:
               data = json.load(f)
           acc = data['multi_run']['metrics']['decision_accuracy']['mean']
           print(f'Accuracy: {acc:.4f}')

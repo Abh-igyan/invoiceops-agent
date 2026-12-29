@@ -48,7 +48,7 @@ def _render_digital_pdf(
     layout_style: LayoutStyle,
 ) -> None:
     """Render crisp vector PDF using ReportLab with one of three distinct layouts."""
-    c = canvas.Canvas(str(output_path), pagesize=LETTER)
+    c = canvas.Canvas(str(output_path), pagesize=LETTER, invariant=1)
     width, height = LETTER
 
     if layout_style == "classic_corporate":
@@ -264,7 +264,7 @@ def _render_noisy_scanned_pdf(
     img.save(buf, format="JPEG", quality=82)
     buf.seek(0)
 
-    c = canvas.Canvas(str(output_path), pagesize=LETTER)
+    c = canvas.Canvas(str(output_path), pagesize=LETTER, invariant=1)
     width, height = LETTER
     c.drawImage(ImageReader(buf), 0, 0, width=width, height=height)
     c.save()

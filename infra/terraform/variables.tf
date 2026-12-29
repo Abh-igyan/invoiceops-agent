@@ -30,17 +30,21 @@ variable "billing_account_id" {
 variable "agent_image" {
   description = "Container image URI for the InvoiceOps agent Cloud Run service"
   type        = string
-  default     = "us-central1-docker.pkg.dev/PROJECT_ID/invoiceops/agent:latest"
 }
 
 variable "erp_image" {
   description = "Container image URI for the Mock ERP Cloud Run service"
   type        = string
-  default     = "us-central1-docker.pkg.dev/PROJECT_ID/invoiceops/erp:latest"
 }
 
 variable "monthly_budget_usd" {
   description = "Monthly spending budget in USD"
   type        = number
   default     = 10
+}
+
+variable "allow_demo_key" {
+  description = "Accept the public demo API key from the README. Set to false for private use."
+  type        = bool
+  default     = true
 }
