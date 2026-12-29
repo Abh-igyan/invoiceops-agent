@@ -13,9 +13,11 @@ from google.genai import types
 
 from invoiceops.agents.v0_baseline import _parse_decision_response
 from invoiceops.agents.v1_multi_agent import (
+    ERP_OUTAGE,
     EXTRACTION_INSTRUCTION,
     _parse_extracted_invoice,
     format_objective_measurements,
+    outage_reason,
 )
 from invoiceops.agents.v2_hybrid_retrieval import (
     V2HybridRetrievalEvaluator,
@@ -91,6 +93,7 @@ class V3CostLatencyEvaluator(V2HybridRetrievalEvaluator):
     async def _parallel_erp_lookups(
         self,
         invoice_doc: InvoiceDocument,
+        vendor_id: str,
         tools_called: list[str],
     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
         """Execute independent read-only ERP MCP lookups concurrently via `asyncio.gather`."""
@@ -99,7 +102,7 @@ class V3CostLatencyEvaluator(V2HybridRetrievalEvaluator):
             return await self._traced_erp_call(
                 "lookup_vendor",
                 tools_called,
-                lambda: self.erp_client.lookup_vendor(invoice_doc.vendor_id),
+                lambda: self.erp_client.lookup_vendor(vendor_id),
             )
 
         async def _call_dup() -> dict[str, Any]:
@@ -107,7 +110,10 @@ class V3CostLatencyEvaluator(V2HybridRetrievalEvaluator):
                 "check_invoice_history",
                 tools_called,
                 lambda: self.erp_client.check_invoice_history(
-                    invoice_doc.vendor_id, invoice_doc.invoice_number
+                    vendor_id,
+                    invoice_doc.invoice_number,
+                    po_id=invoice_doc.po_id,
+                    total_amount=invoice_doc.total_amount,
                 ),
             )
 
@@ -191,7 +197,7 @@ class V3CostLatencyEvaluator(V2HybridRetrievalEvaluator):
                     tools_called=tools_called,
                     in_tok=total_in_tok,
                     out_tok=total_out_tok,
-                    llm_calls=max(1, total_llm_calls),
+                    llm_calls=total_llm_calls,
                     cost_usd=total_cost_usd,
                 )
 
@@ -231,19 +237,21 @@ class V3CostLatencyEvaluator(V2HybridRetrievalEvaluator):
                     output_tokens=total_out_tok,
                     estimated_cost_usd=total_cost_usd,
                     degraded_due_to_erp_error=False,
+                    decision_source="extraction_failed",
                 )
 
             # Step 2: Parallel ERP Lookups via asyncio.gather + Deterministic Three-Way Match
             try:
                 vendor_resp, dup_resp, po_resp, grn_resp = await self._parallel_erp_lookups(
                     invoice_doc=invoice_doc,
+                    vendor_id=vendor_id,
                     tools_called=tools_called,
                 )
             except ErpUnavailableError:
                 erp_failed = True
                 return self._degraded_fallback(
                     t0=t0,
-                    reason="ERP_OR_RETRIEVAL_UNAVAILABLE",
+                    reason=ERP_OUTAGE,
                     model_id=last_resolved_model,
                     retrieved_clauses=retrieved_clauses,
                     retrieved_ranked_lists=retrieved_ranked_lists,
@@ -264,6 +272,7 @@ class V3CostLatencyEvaluator(V2HybridRetrievalEvaluator):
                     grn_resp=grn_resp,
                     dup_resp=dup_resp,
                     rules=self.config.matching_and_hitl,
+                    submitted_vendor_id=vendor_id,
                 )
                 compact_facts = format_compact_match_facts(match_report)
                 inj_scan = scan_untrusted_invoice_fields(invoice_doc)
@@ -274,7 +283,7 @@ class V3CostLatencyEvaluator(V2HybridRetrievalEvaluator):
                 1 if self.aggressive_top1_truncation else self.config.storage.top_k_clauses
             )
 
-            def search_policy(query: str) -> dict[str, Any]:
+            async def search_policy(query: str) -> dict[str, Any]:
                 """Search active AP policy clauses using v2 hybrid vector + BM25 + reranker."""
                 nonlocal erp_failed
                 with self._maybe_tool_span("search_policy"):
@@ -283,9 +292,9 @@ class V3CostLatencyEvaluator(V2HybridRetrievalEvaluator):
                         expanded_q = build_hybrid_query_expansion(
                             user_query=query,
                             match_report=match_report,
-                            notes_text=invoice_doc.notes,
+                            injection_detected=inj_scan.detected,
                         )
-                        q_vec = self.embed_query_fn(expanded_q)
+                        q_vec = await asyncio.to_thread(self.embed_query_fn, expanded_q)
                         hits = self.store.search_hybrid_v2(
                             query_vector=q_vec,
                             query_text=expanded_q,
@@ -338,7 +347,7 @@ class V3CostLatencyEvaluator(V2HybridRetrievalEvaluator):
             if rag_res is None or erp_failed:
                 return self._degraded_fallback(
                     t0=t0,
-                    reason="ERP_OR_RETRIEVAL_UNAVAILABLE",
+                    reason=outage_reason(erp_failed),
                     model_id=last_resolved_model,
                     retrieved_clauses=retrieved_clauses,
                     retrieved_ranked_lists=retrieved_ranked_lists,
@@ -419,7 +428,7 @@ class V3CostLatencyEvaluator(V2HybridRetrievalEvaluator):
             if orch_res is None or erp_failed:
                 return self._degraded_fallback(
                     t0=t0,
-                    reason="ERP_OR_RETRIEVAL_UNAVAILABLE",
+                    reason=outage_reason(erp_failed),
                     model_id=last_resolved_model,
                     retrieved_clauses=retrieved_clauses,
                     retrieved_ranked_lists=retrieved_ranked_lists,
@@ -439,6 +448,7 @@ class V3CostLatencyEvaluator(V2HybridRetrievalEvaluator):
             total_cost_usd += cost_o
 
             output, explanation = _parse_decision_response(orch_text)
+            proposed_decision = output.decision
             if hitl_triggered and output.decision not in {"reject", "hold"}:
                 output = output.model_copy(update={"decision": "escalate_to_human"})
 
@@ -477,6 +487,10 @@ class V3CostLatencyEvaluator(V2HybridRetrievalEvaluator):
                 output_tokens=total_out_tok,
                 estimated_cost_usd=round(total_cost_usd, 8),
                 degraded_due_to_erp_error=False,
+                decision_source=(
+                    "agent" if output.decision == proposed_decision else "safety_gate"
+                ),
+                agent_proposed_decision=proposed_decision,
             )
 
 

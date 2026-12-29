@@ -58,6 +58,7 @@ docs/RESUME_BULLETS.md
 *.sqlite3
 *.db
 results/raw/
+tmp/
 results/traces/*.jsonl
 
 # Terraform (Phase P4)

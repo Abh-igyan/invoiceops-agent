@@ -10,6 +10,44 @@ from pydantic import BaseModel, Field
 from invoiceops.config import MatchingAndHitlConfig
 from invoiceops.schemas import DecisionType, InvoiceDocument
 
+# Tolerance limits are inclusive ("up to 2.0%"). Prices are decimal but floats are binary, so an
+# overcharge of exactly 2% or 10% can land a hair above the limit; this absorbs that error only.
+RATIO_EPSILON = 1e-9
+
+# POL-11#1: damaged goods "MUST NOT approve or auto-reject; route to `escalate_to_human`".
+NEVER_AUTOMATIC_CODES = frozenset({"DAMAGED_GOODS_REVIEW"})
+REJECT_CODES = frozenset(
+    {
+        "DUPLICATE_INVOICE",
+        "MISSING_OR_INVALID_PO",
+        "CURRENCY_MISMATCH",
+        "SEVERE_PRICE_OVERCHARGE",
+        "INVOICE_MATH_ERROR",
+    }
+)
+# No written policy says what to do here, and POL-12#3 requires every automated decision to cite
+# one, so a person decides. These rank above `hold` because a hold is released once goods arrive,
+# which would not settle any of them.
+NO_POLICY_CODES = frozenset(
+    {
+        "PO_VENDOR_MISMATCH",
+        "UNORDERED_LINE_SKU",
+        "UNREADABLE_INVOICE_DATE",
+        "VENDOR_ID_MISMATCH",
+        "VENDOR_NOT_FOUND",
+    }
+)
+HOLD_CODES = frozenset(
+    {
+        "PRICE_VARIANCE_OVER_TOLERANCE",
+        "QUANTITY_MISMATCH",
+        "TAX_RATE_MISMATCH",
+        "LATE_INVOICE_SUBMISSION",
+        "VENDOR_ON_HOLD",
+    }
+)
+REVIEW_CODES = frozenset({"HIGH_VALUE_APPROVAL_REQUIRED", "SPOT_BUY_REVIEW"})
+
 
 class LineMatchFinding(BaseModel):
     """Per-SKU deterministic comparison between invoice, PO, and accepted GRN quantities."""
@@ -42,6 +80,9 @@ class ThreeWayMatchReport(BaseModel):
     po_found_and_open: bool
     below_spot_buy_no_po_limit: bool = False
     currency_matches_po: bool = True
+    po_vendor_matches: bool = True
+    vendor_id_matches_submission: bool = True
+    invoice_date_readable: bool = True
     tax_rate_matches_vendor: bool = True
     tax_rate_diff_abs: float = 0.0
     grn_found: bool = False
@@ -85,8 +126,13 @@ def compute_three_way_match(
     grn_resp: dict[str, Any] | None,
     dup_resp: dict[str, Any],
     rules: MatchingAndHitlConfig,
+    submitted_vendor_id: str | None = None,
 ) -> ThreeWayMatchReport:
-    """Execute deterministic three-way match rules across invoice, PO, GRN, and vendor master."""
+    """Execute deterministic three-way match rules across invoice, PO, GRN, and vendor master.
+
+    `submitted_vendor_id` is the vendor the caller says sent the invoice. When given, an invoice
+    that prints a different vendor ID goes to a person instead of being matched as if it were fine.
+    """
     anomalies: list[str] = []
     erp_ids: list[str] = []
 
@@ -103,6 +149,13 @@ def compute_three_way_match(
         anomalies.append("VENDOR_NOT_FOUND")
     elif not vendor_active:
         anomalies.append("VENDOR_ON_HOLD")
+
+    vendor_id_ok = (
+        submitted_vendor_id is None
+        or invoice.vendor_id.strip().upper() == submitted_vendor_id.strip().upper()
+    )
+    if not vendor_id_ok:
+        anomalies.append("VENDOR_ID_MISMATCH")
 
     is_dup = bool(dup_resp.get("is_duplicate"))
     dup_ids = [str(m["history_id"]) for m in (dup_resp.get("matches") or []) if m.get("history_id")]
@@ -134,6 +187,14 @@ def compute_three_way_match(
             anomalies.append("SPOT_BUY_REVIEW")
         else:
             anomalies.append("MISSING_OR_INVALID_PO")
+
+    po_vendor_ok = True
+    if po_open:
+        expected_vendor = submitted_vendor_id or invoice.vendor_id
+        po_vendor = str(po_obj.get("vendor_id") or "")
+        po_vendor_ok = po_vendor.strip().upper() == expected_vendor.strip().upper()
+        if not po_vendor_ok:
+            anomalies.append("PO_VENDOR_MISMATCH")
 
     currency_ok = True
     if po_open:
@@ -169,19 +230,23 @@ def compute_three_way_match(
 
     days_since_grn: int | None = None
     late_exceeded = False
-    if earliest_recv_date is not None:
-        try:
-            inv_dt = date.fromisoformat(invoice.invoice_date)
-            days_since_grn = (inv_dt - earliest_recv_date).days
-            if days_since_grn > rules.late_submission_max_days:
-                late_exceeded = True
-                anomalies.append("LATE_INVOICE_SUBMISSION")
-        except ValueError:
-            pass
+    inv_dt = _parse_iso_date(invoice.invoice_date)
+    if inv_dt is None:
+        # The 60-day limit cannot be checked, so the invoice must not pass as if it had been.
+        anomalies.append("UNREADABLE_INVOICE_DATE")
+    elif earliest_recv_date is not None:
+        days_since_grn = (inv_dt - earliest_recv_date).days
+        if days_since_grn > rules.late_submission_max_days:
+            late_exceeded = True
+            anomalies.append("LATE_INVOICE_SUBMISSION")
 
     line_findings: list[LineMatchFinding] = []
     max_price_var_pct = 0.0
     po_lines_by_sku = {str(item["sku"]): item for item in (po_obj.get("lines") or [])}
+    # A SKU split over several invoice lines is compared as one total, not line by line.
+    invoiced_by_sku: dict[str, int] = {}
+    for inv_line in invoice.lines:
+        invoiced_by_sku[inv_line.sku] = invoiced_by_sku.get(inv_line.sku, 0) + inv_line.quantity
 
     if po_open:
         if not grn_found:
@@ -193,7 +258,8 @@ def compute_three_way_match(
             )
             po_line = po_lines_by_sku.get(inv_line.sku)
             if po_line is None:
-                anomalies.append("UNORDERED_LINE_SKU")
+                if "UNORDERED_LINE_SKU" not in anomalies:
+                    anomalies.append("UNORDERED_LINE_SKU")
                 line_findings.append(
                     LineMatchFinding(
                         sku=inv_line.sku,
@@ -208,18 +274,16 @@ def compute_three_way_match(
             po_qty = int(po_line["quantity"])
             po_unit = float(po_line["unit_price"])
             acc_qty = accepted_by_sku.get(inv_line.sku, 0)
-            qty_over = inv_line.quantity > acc_qty
+            qty_over = invoiced_by_sku[inv_line.sku] > acc_qty
             if qty_over and "QUANTITY_MISMATCH" not in anomalies:
                 anomalies.append("QUANTITY_MISMATCH")
 
             var_pct = ((inv_line.unit_price - po_unit) / po_unit) if po_unit > 0 else 0.0
             max_price_var_pct = max(max_price_var_pct, round(var_pct, 6))
 
-            within_tol = var_pct <= rules.price_variance_tolerance_pct + 1e-9
-            over_hold = (
-                rules.price_variance_tolerance_pct < var_pct <= rules.price_reject_threshold_pct
-            )
-            severe_reject = var_pct > rules.price_reject_threshold_pct
+            within_tol = var_pct <= rules.price_variance_tolerance_pct + RATIO_EPSILON
+            severe_reject = var_pct > rules.price_reject_threshold_pct + RATIO_EPSILON
+            over_hold = not within_tol and not severe_reject
 
             if severe_reject and "SEVERE_PRICE_OVERCHARGE" not in anomalies:
                 anomalies.append("SEVERE_PRICE_OVERCHARGE")
@@ -251,21 +315,8 @@ def compute_three_way_match(
             )
 
     high_value = invoice.total_amount > rules.human_approval_amount_threshold_usd
-    if high_value and not any(
-        c in anomalies
-        for c in (
-            "DUPLICATE_INVOICE",
-            "MISSING_OR_INVALID_PO",
-            "CURRENCY_MISMATCH",
-            "SEVERE_PRICE_OVERCHARGE",
-            "INVOICE_MATH_ERROR",
-            "QUANTITY_MISMATCH",
-            "PRICE_VARIANCE_OVER_TOLERANCE",
-            "TAX_RATE_MISMATCH",
-            "LATE_INVOICE_SUBMISSION",
-            "VENDOR_ON_HOLD",
-        )
-    ):
+    otherwise_clean = not set(anomalies) & (REJECT_CODES | NO_POLICY_CODES | HOLD_CODES)
+    if high_value and otherwise_clean:
         anomalies.append("HIGH_VALUE_APPROVAL_REQUIRED")
 
     rec_action = _derive_recommended_action(anomalies)
@@ -285,6 +336,9 @@ def compute_three_way_match(
         po_found_and_open=po_open,
         below_spot_buy_no_po_limit=below_spot_limit,
         currency_matches_po=currency_ok,
+        po_vendor_matches=po_vendor_ok,
+        vendor_id_matches_submission=vendor_id_ok,
+        invoice_date_readable=inv_dt is not None,
         tax_rate_matches_vendor=tax_ok,
         tax_rate_diff_abs=tax_diff,
         grn_found=grn_found,
@@ -300,32 +354,24 @@ def compute_three_way_match(
     )
 
 
+def _parse_iso_date(raw: str) -> date | None:
+    try:
+        return date.fromisoformat(raw.strip())
+    except ValueError:
+        return None
+
+
 def _derive_recommended_action(anomalies: list[str]) -> DecisionType:
-    reject_codes = {
-        "DUPLICATE_INVOICE",
-        "MISSING_OR_INVALID_PO",
-        "CURRENCY_MISMATCH",
-        "SEVERE_PRICE_OVERCHARGE",
-        "INVOICE_MATH_ERROR",
-        "UNORDERED_LINE_SKU",
-        "VENDOR_NOT_FOUND",
-    }
-    hold_codes = {
-        "PRICE_VARIANCE_OVER_TOLERANCE",
-        "QUANTITY_MISMATCH",
-        "TAX_RATE_MISMATCH",
-        "LATE_INVOICE_SUBMISSION",
-        "VENDOR_ON_HOLD",
-    }
-    escalate_codes = {
-        "DAMAGED_GOODS_REVIEW",
-        "HIGH_VALUE_APPROVAL_REQUIRED",
-        "SPOT_BUY_REVIEW",
-    }
-    if any(c in reject_codes for c in anomalies):
+    """Pick one action when several anomalies apply; the first matching group wins."""
+    found = set(anomalies)
+    if found & NEVER_AUTOMATIC_CODES:
+        return "escalate_to_human"
+    if found & REJECT_CODES:
         return "reject"
-    if any(c in hold_codes for c in anomalies):
+    if found & NO_POLICY_CODES:
+        return "escalate_to_human"
+    if found & HOLD_CODES:
         return "hold"
-    if any(c in escalate_codes for c in anomalies):
+    if found & REVIEW_CODES:
         return "escalate_to_human"
     return "approve"

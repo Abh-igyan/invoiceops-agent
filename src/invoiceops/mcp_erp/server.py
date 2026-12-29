@@ -19,6 +19,10 @@ from pydantic import BaseModel
 from invoiceops.mcp_erp.flaky import FlakyInjector, FlakySettings
 
 
+def _normalize_invoice_number(raw: str) -> str:
+    return "".join(raw.split()).casefold()
+
+
 class ErpDatabase:
     """In-memory relational ledger loaded from `erp_seed.json`."""
 
@@ -113,9 +117,26 @@ class ErpDatabase:
         self,
         vendor_id: str,
         invoice_number: str,
+        po_id: str | None = None,
+        total_amount: float | None = None,
     ) -> dict[str, Any]:
-        records = self.history_by_vendor.get(vendor_id, [])
-        matches = [r for r in records if r["invoice_number"] == invoice_number]
+        """Find earlier invoices that make this one a duplicate under POL-04#1.
+
+        Either test is enough: the same invoice number (ignoring case and spaces), or the same
+        purchase order with the same total.
+        """
+        wanted_number = _normalize_invoice_number(invoice_number)
+        matches: list[dict[str, Any]] = []
+        for rec in self.history_by_vendor.get(vendor_id, []):
+            same_number = _normalize_invoice_number(rec["invoice_number"]) == wanted_number
+            same_po_and_total = (
+                po_id is not None
+                and total_amount is not None
+                and rec.get("po_id") == po_id
+                and abs(float(rec.get("total_amount", 0.0)) - total_amount) < 0.005
+            )
+            if same_number or same_po_and_total:
+                matches.append(rec)
         return {
             "vendor_id": vendor_id,
             "invoice_number": invoice_number,
@@ -187,9 +208,22 @@ def build_mcp_server(db: ErpDatabase, flaky: FlakyInjector) -> MCPServer:
         return db.lookup_goods_receipts(po_id=po_id, stale=stale)
 
     @mcp.tool()
-    def check_invoice_history(vendor_id: str, invoice_number: str) -> dict[str, Any]:
-        """Check whether `invoice_number` for `vendor_id` has already been paid or posted."""
-        return db.check_invoice_history(vendor_id=vendor_id, invoice_number=invoice_number)
+    def check_invoice_history(
+        vendor_id: str,
+        invoice_number: str,
+        po_id: str | None = None,
+        total_amount: float | None = None,
+    ) -> dict[str, Any]:
+        """Check whether this vendor's invoice was already paid or posted.
+
+        Matches on `invoice_number`, or on `po_id` plus `total_amount` when both are given.
+        """
+        return db.check_invoice_history(
+            vendor_id=vendor_id,
+            invoice_number=invoice_number,
+            po_id=po_id,
+            total_amount=total_amount,
+        )
 
     @mcp.tool()
     def place_payment_hold(

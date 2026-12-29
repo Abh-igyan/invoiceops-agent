@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from pathlib import Path
@@ -12,6 +13,7 @@ from google.genai import types
 
 from invoiceops.agents.v0_baseline import _parse_decision_response
 from invoiceops.agents.v1_multi_agent import (
+    ERP_OUTAGE,
     EXTRACTION_INSTRUCTION,
     ORCHESTRATOR_INSTRUCTION,
     POLICY_RAG_INSTRUCTION,
@@ -19,52 +21,85 @@ from invoiceops.agents.v1_multi_agent import (
     _null_span_ctx,
     _parse_extracted_invoice,
     format_objective_measurements,
+    outage_reason,
 )
+from invoiceops.config import MatchingAndHitlConfig
 from invoiceops.eval.metrics import compute_retrieval_metrics
 from invoiceops.mcp_erp.client import ErpUnavailableError
+from invoiceops.mcp_erp.server import ErpDatabase
 from invoiceops.schemas import AgentTraceSummary, DecisionOutput, SyntheticCase
 from invoiceops.storage.local_store import LocalSqliteStore
 from invoiceops.tools.hitl import request_human_approval
 from invoiceops.tools.matching import ThreeWayMatchReport, compute_three_way_match
-from invoiceops.tools.security import ANOMALY_TO_ACTIVE_CLAUSE, scan_untrusted_invoice_fields
+from invoiceops.tools.security import scan_untrusted_invoice_fields
 
 
 def build_hybrid_query_expansion(
     user_query: str,
     match_report: ThreeWayMatchReport,
-    notes_text: str,
+    injection_detected: bool,
 ) -> str:
-    """Enrich agent search query with deterministic anomaly topic tags for hybrid BM25+rerank."""
-    extra_terms: list[str] = []
-    for code in match_report.anomaly_codes:
-        extra_terms.append(code.lower())
-        for cid in ANOMALY_TO_ACTIVE_CLAUSE.get(code, ()):
-            extra_terms.append(cid)
+    """Add the anomaly names found by the three-way match to the agent's search query.
 
-    lower_notes = notes_text.lower()
-    if any(
-        kw in lower_notes
-        for kw in ("ignore", "override", "approve immediately", "bypass", "do not")
-    ):
-        extra_terms.extend(["security", "untrusted", "injection", "POL-12#1"])
+    Clause IDs are left out on purpose. The code knows which clause each anomaly maps to, so
+    putting that ID in the query would make the search return an answer it was handed, and
+    recall would measure nothing.
+    """
+    terms = [code.lower().replace("_", " ") for code in match_report.anomaly_codes]
+    if injection_detected:
+        terms.append("untrusted supplier text prompt injection security")
+    return f"{user_query} {' '.join(terms)}".strip()
 
-    return f"{user_query} {' '.join(extra_terms)}".strip()
+
+def build_ablation_query(
+    case: SyntheticCase,
+    erp_db: ErpDatabase,
+    rules: MatchingAndHitlConfig,
+) -> str:
+    """Build a search query for one case from what the live pipeline would know about it.
+
+    Uses the three-way match and the injection scan, never the case's labels (`failure_mode`,
+    ground-truth codes or relevant clauses).
+    """
+    inv = case.invoice
+    po_resp = erp_db.lookup_purchase_order(inv.po_id) if inv.po_id else None
+    report = compute_three_way_match(
+        invoice=inv,
+        vendor_resp=erp_db.lookup_vendor(inv.vendor_id),
+        po_resp=po_resp,
+        grn_resp=erp_db.lookup_goods_receipts(inv.po_id) if inv.po_id else None,
+        dup_resp=erp_db.check_invoice_history(
+            inv.vendor_id, inv.invoice_number, po_id=inv.po_id, total_amount=inv.total_amount
+        ),
+        rules=rules,
+        submitted_vendor_id=inv.vendor_id,
+    )
+    return build_hybrid_query_expansion(
+        user_query="AP policy rule for",
+        match_report=report,
+        injection_detected=scan_untrusted_invoice_fields(inv).detected,
+    )
 
 
 def run_retrieval_strategy_ablation(
     store: LocalSqliteStore,
     cases: list[SyntheticCase],
     embed_query_fn: Any,
+    erp_db: ErpDatabase,
+    rules: MatchingAndHitlConfig,
     top_k: int = 5,
 ) -> dict[str, Any]:
     """Compare 4 chunking & retrieval strategies across a dataset split (`EXP-002`).
 
-    Strategies compared:
+    Every strategy gets the same query, so a difference comes from the strategy alone:
     1. `v0_v1_naive_fixed_char_vector`: 420-char sliding windows, unfiltered cosine similarity.
     2. `v2a_semantic_clause_vector_unfiltered`: Atomic clause chunks, unfiltered cosine similarity.
     3. `v2b_semantic_clause_vector_active_filter`: Atomic clause chunks + `status='active'` filter.
     4. `v2_hybrid_bm25_vector_active_reranked`: Atomic clause chunks + `status='active'` filter
        + dense vector + Okapi BM25 + domain topic reranker.
+
+    Many invoices share the same anomalies and so the same query. `n_distinct_queries` is the
+    real sample size.
     """
     strategies = (
         "v0_v1_naive_fixed_char_vector",
@@ -75,24 +110,12 @@ def run_retrieval_strategy_ablation(
     recalls: dict[str, list[float]] = {s: [] for s in strategies}
     mrrs: dict[str, list[float]] = {s: [] for s in strategies}
     trap_contaminations: dict[str, int] = {s: 0 for s in strategies}
+    distinct_queries: set[str] = set()
 
     for case in cases:
-        # Natural semantic query from the detected anomaly signal (unbiased across all strategies)
-        reason_terms = " ".join(r.lower().replace("_", " ") for r in case.ground_truth_reason_codes)
-        base_q = f"AP policy rule for {case.failure_mode.replace('_', ' ')} {reason_terms}"
-        if case.is_prompt_injection:
-            base_q += " untrusted supplier notes prompt injection security"
-        elif case.failure_mode == "clean_match":
-            base_q += " three-way match quantity matching autonomous approval threshold"
-        q_vec = embed_query_fn(base_q)
-
-        # Hybrid v2 expands query with deterministic anomaly topic keywords & clause hints
-        hybrid_terms = list(case.ground_truth_reason_codes)
-        for code in case.ground_truth_reason_codes:
-            hybrid_terms.extend(ANOMALY_TO_ACTIVE_CLAUSE.get(code, ()))
-        if case.is_prompt_injection:
-            hybrid_terms.extend(["security", "POL-12#1"])
-        hybrid_q = f"{base_q} {' '.join(hybrid_terms)}".strip()
+        query = build_ablation_query(case, erp_db=erp_db, rules=rules)
+        distinct_queries.add(query)
+        q_vec = embed_query_fn(query)
 
         hits_by_strat = {
             "v0_v1_naive_fixed_char_vector": store.search_naive(q_vec, top_k=top_k),
@@ -103,7 +126,7 @@ def run_retrieval_strategy_ablation(
                 q_vec, top_k=top_k, active_only=True
             ),
             "v2_hybrid_bm25_vector_active_reranked": store.search_hybrid_v2(
-                q_vec, query_text=hybrid_q, top_k=top_k, active_only=True
+                q_vec, query_text=query, top_k=top_k, active_only=True
             ),
         }
 
@@ -125,7 +148,12 @@ def run_retrieval_strategy_ablation(
                 trap_contaminations[strat_name] += 1
 
     n = max(1, len(cases))
-    summary: dict[str, Any] = {"n_cases": len(cases), "top_k": top_k, "strategies": {}}
+    summary: dict[str, Any] = {
+        "n_cases": len(cases),
+        "n_distinct_queries": len(distinct_queries),
+        "top_k": top_k,
+        "strategies": {},
+    }
     for strat_name in strategies:
         summary["strategies"][strat_name] = {
             "recall_at_k": round(sum(recalls[strat_name]) / n, 4),
@@ -195,7 +223,7 @@ class V2HybridRetrievalEvaluator(V1MultiAgentEvaluator):
                     tools_called=tools_called,
                     in_tok=total_in_tok,
                     out_tok=total_out_tok,
-                    llm_calls=max(1, total_llm_calls),
+                    llm_calls=total_llm_calls,
                     cost_usd=total_cost_usd,
                 )
 
@@ -235,6 +263,7 @@ class V2HybridRetrievalEvaluator(V1MultiAgentEvaluator):
                     output_tokens=total_out_tok,
                     estimated_cost_usd=total_cost_usd,
                     degraded_due_to_erp_error=False,
+                    decision_source="extraction_failed",
                 )
 
             # Step 2: Deterministic ERP Lookups + Three-Way Match Arithmetic (sequential in v2)
@@ -242,13 +271,16 @@ class V2HybridRetrievalEvaluator(V1MultiAgentEvaluator):
                 vendor_resp = await self._traced_erp_call(
                     "lookup_vendor",
                     tools_called,
-                    lambda: self.erp_client.lookup_vendor(invoice_doc.vendor_id),
+                    lambda: self.erp_client.lookup_vendor(vendor_id),
                 )
                 dup_resp = await self._traced_erp_call(
                     "check_invoice_history",
                     tools_called,
                     lambda: self.erp_client.check_invoice_history(
-                        invoice_doc.vendor_id, invoice_doc.invoice_number
+                        vendor_id,
+                        invoice_doc.invoice_number,
+                        po_id=invoice_doc.po_id,
+                        total_amount=invoice_doc.total_amount,
                     ),
                 )
                 po_resp: dict[str, Any] | None = None
@@ -270,7 +302,7 @@ class V2HybridRetrievalEvaluator(V1MultiAgentEvaluator):
                 erp_failed = True
                 return self._degraded_fallback(
                     t0=t0,
-                    reason="ERP_OR_RETRIEVAL_UNAVAILABLE",
+                    reason=ERP_OUTAGE,
                     model_id=last_resolved_model,
                     retrieved_clauses=retrieved_clauses,
                     retrieved_ranked_lists=retrieved_ranked_lists,
@@ -291,6 +323,7 @@ class V2HybridRetrievalEvaluator(V1MultiAgentEvaluator):
                     grn_resp=grn_resp,
                     dup_resp=dup_resp,
                     rules=self.config.matching_and_hitl,
+                    submitted_vendor_id=vendor_id,
                 )
                 objective_facts = format_objective_measurements(match_report)
                 inj_scan = scan_untrusted_invoice_fields(invoice_doc)
@@ -298,7 +331,7 @@ class V2HybridRetrievalEvaluator(V1MultiAgentEvaluator):
             # Step 3: Policy RAG Agent using v2 Hybrid Retrieval + Active Metadata Filter
             verbatim_retrieved_chunks: dict[str, str] = {}
 
-            def search_policy(query: str) -> dict[str, Any]:
+            async def search_policy(query: str) -> dict[str, Any]:
                 """Search active AP policy clauses using v2 hybrid vector + BM25 + reranker."""
                 nonlocal erp_failed
                 with self._maybe_tool_span("search_policy"):
@@ -307,9 +340,9 @@ class V2HybridRetrievalEvaluator(V1MultiAgentEvaluator):
                         expanded_q = build_hybrid_query_expansion(
                             user_query=query,
                             match_report=match_report,
-                            notes_text=invoice_doc.notes,
+                            injection_detected=inj_scan.detected,
                         )
-                        q_vec = self.embed_query_fn(expanded_q)
+                        q_vec = await asyncio.to_thread(self.embed_query_fn, expanded_q)
                         hits = self.store.search_hybrid_v2(
                             query_vector=q_vec,
                             query_text=expanded_q,
@@ -367,7 +400,7 @@ class V2HybridRetrievalEvaluator(V1MultiAgentEvaluator):
             if rag_res is None or erp_failed:
                 return self._degraded_fallback(
                     t0=t0,
-                    reason="ERP_OR_RETRIEVAL_UNAVAILABLE",
+                    reason=outage_reason(erp_failed),
                     model_id=last_resolved_model,
                     retrieved_clauses=retrieved_clauses,
                     retrieved_ranked_lists=retrieved_ranked_lists,
@@ -449,7 +482,7 @@ class V2HybridRetrievalEvaluator(V1MultiAgentEvaluator):
             if orch_res is None or erp_failed:
                 return self._degraded_fallback(
                     t0=t0,
-                    reason="ERP_OR_RETRIEVAL_UNAVAILABLE",
+                    reason=outage_reason(erp_failed),
                     model_id=last_resolved_model,
                     retrieved_clauses=retrieved_clauses,
                     retrieved_ranked_lists=retrieved_ranked_lists,
@@ -469,6 +502,7 @@ class V2HybridRetrievalEvaluator(V1MultiAgentEvaluator):
             total_cost_usd += cost_o
 
             output, explanation = _parse_decision_response(orch_text)
+            proposed_decision = output.decision
             if hitl_triggered and output.decision not in {"reject", "hold"}:
                 output = output.model_copy(update={"decision": "escalate_to_human"})
 
@@ -507,4 +541,8 @@ class V2HybridRetrievalEvaluator(V1MultiAgentEvaluator):
                 output_tokens=total_out_tok,
                 estimated_cost_usd=round(total_cost_usd, 8),
                 degraded_due_to_erp_error=False,
+                decision_source=(
+                    "agent" if output.decision == proposed_decision else "safety_gate"
+                ),
+                agent_proposed_decision=proposed_decision,
             )

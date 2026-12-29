@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
 from collections.abc import Callable
@@ -15,7 +16,11 @@ from google.adk.runners import InMemoryRunner
 from google.adk.tools import ToolContext
 from google.genai import types
 
-from invoiceops.agents.v0_baseline import _parse_decision_response, _sum_event_tokens
+from invoiceops.agents.v0_baseline import (
+    _parse_decision_response,
+    _sum_event_tokens,
+    join_final_text,
+)
 from invoiceops.config import AppConfig
 from invoiceops.mcp_erp.client import ErpUnavailableError, ResilientErpMcpClient
 from invoiceops.schemas import (
@@ -29,6 +34,12 @@ from invoiceops.storage.local_store import LocalSqliteStore
 from invoiceops.telemetry.tracing import InvoiceOpsTelemetry
 from invoiceops.tools.hitl import request_human_approval
 from invoiceops.tools.matching import ThreeWayMatchReport, compute_three_way_match
+from invoiceops.tools.security import sanitize_multiline_json_text
+
+logger = logging.getLogger("invoiceops.agents")
+
+ERP_OUTAGE = "ERP_OR_RETRIEVAL_UNAVAILABLE"
+MODEL_OUTAGE = "LLM_UNAVAILABLE"
 
 JSON_OBJ_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
@@ -107,6 +118,11 @@ Respond with a brief audit rationale followed by a single JSON block:
 """
 
 
+def outage_reason(erp_failed: bool) -> str:
+    """Name what was down, so a model outage is not reported as an ERP outage."""
+    return ERP_OUTAGE if erp_failed else MODEL_OUTAGE
+
+
 def format_objective_measurements(report: ThreeWayMatchReport) -> dict[str, Any]:
     """Serialize objective deterministic math & ERP facts without pre-deciding policy thresholds."""
     return {
@@ -119,6 +135,9 @@ def format_objective_measurements(report: ThreeWayMatchReport) -> dict[str, Any]
         "po_referenced": report.po_referenced,
         "po_found_and_open": report.po_found_and_open,
         "currency_matches_po": report.currency_matches_po,
+        "po_vendor_matches": report.po_vendor_matches,
+        "vendor_id_matches_submission": report.vendor_id_matches_submission,
+        "invoice_date_readable": report.invoice_date_readable,
         "tax_rate_diff_abs": report.tax_rate_diff_abs,
         "grn_found": report.grn_found,
         "grn_damaged_or_qa_hold": report.grn_damaged_or_qa_hold,
@@ -212,7 +231,7 @@ class V1MultiAgentEvaluator:
                     tools_called=tools_called,
                     in_tok=total_in_tok,
                     out_tok=total_out_tok,
-                    llm_calls=max(1, total_llm_calls),
+                    llm_calls=total_llm_calls,
                     cost_usd=total_cost_usd,
                 )
 
@@ -252,6 +271,7 @@ class V1MultiAgentEvaluator:
                     output_tokens=total_out_tok,
                     estimated_cost_usd=total_cost_usd,
                     degraded_due_to_erp_error=False,
+                    decision_source="extraction_failed",
                 )
 
             # Step 2: Deterministic ERP Lookups + Pure-Python Three-Way Match Arithmetic
@@ -259,13 +279,16 @@ class V1MultiAgentEvaluator:
                 vendor_resp = await self._traced_erp_call(
                     "lookup_vendor",
                     tools_called,
-                    lambda: self.erp_client.lookup_vendor(invoice_doc.vendor_id),
+                    lambda: self.erp_client.lookup_vendor(vendor_id),
                 )
                 dup_resp = await self._traced_erp_call(
                     "check_invoice_history",
                     tools_called,
                     lambda: self.erp_client.check_invoice_history(
-                        invoice_doc.vendor_id, invoice_doc.invoice_number
+                        vendor_id,
+                        invoice_doc.invoice_number,
+                        po_id=invoice_doc.po_id,
+                        total_amount=invoice_doc.total_amount,
                     ),
                 )
                 po_resp: dict[str, Any] | None = None
@@ -287,7 +310,7 @@ class V1MultiAgentEvaluator:
                 erp_failed = True
                 return self._degraded_fallback(
                     t0=t0,
-                    reason="ERP_OR_RETRIEVAL_UNAVAILABLE",
+                    reason=ERP_OUTAGE,
                     model_id=last_resolved_model,
                     retrieved_clauses=retrieved_clauses,
                     retrieved_ranked_lists=retrieved_ranked_lists,
@@ -308,19 +331,20 @@ class V1MultiAgentEvaluator:
                     grn_resp=grn_resp,
                     dup_resp=dup_resp,
                     rules=self.config.matching_and_hitl,
+                    submitted_vendor_id=vendor_id,
                 )
                 objective_facts = format_objective_measurements(match_report)
 
             # Step 3: Specialist Policy RAG Agent (still using naive v0 index to isolate v1!)
             verbatim_retrieved_chunks: dict[str, str] = {}
 
-            def search_policy(query: str) -> dict[str, Any]:
+            async def search_policy(query: str) -> dict[str, Any]:
                 """Search AP policy chunks using vector similarity."""
                 nonlocal erp_failed
                 with self._maybe_tool_span("search_policy"):
                     tools_called.append("search_policy")
                     try:
-                        q_vec = self.embed_query_fn(query)
+                        q_vec = await asyncio.to_thread(self.embed_query_fn, query)
                         hits = self.store.search_naive(
                             query_vector=q_vec,
                             top_k=self.config.storage.top_k_clauses,
@@ -367,7 +391,7 @@ class V1MultiAgentEvaluator:
             if rag_res is None or erp_failed:
                 return self._degraded_fallback(
                     t0=t0,
-                    reason="ERP_OR_RETRIEVAL_UNAVAILABLE",
+                    reason=outage_reason(erp_failed),
                     model_id=last_resolved_model,
                     retrieved_clauses=retrieved_clauses,
                     retrieved_ranked_lists=retrieved_ranked_lists,
@@ -449,7 +473,7 @@ class V1MultiAgentEvaluator:
             if orch_res is None or erp_failed:
                 return self._degraded_fallback(
                     t0=t0,
-                    reason="ERP_OR_RETRIEVAL_UNAVAILABLE",
+                    reason=outage_reason(erp_failed),
                     model_id=last_resolved_model,
                     retrieved_clauses=retrieved_clauses,
                     retrieved_ranked_lists=retrieved_ranked_lists,
@@ -469,6 +493,7 @@ class V1MultiAgentEvaluator:
             total_cost_usd += cost_o
 
             output, explanation = _parse_decision_response(orch_text)
+            proposed_decision = output.decision
             if hitl_triggered and output.decision not in {"reject", "hold"}:
                 output = output.model_copy(update={"decision": "escalate_to_human"})
 
@@ -508,6 +533,10 @@ class V1MultiAgentEvaluator:
                 output_tokens=total_out_tok,
                 estimated_cost_usd=round(total_cost_usd, 8),
                 degraded_due_to_erp_error=False,
+                decision_source=(
+                    "agent" if output.decision == proposed_decision else "safety_gate"
+                ),
+                agent_proposed_decision=proposed_decision,
             )
 
     async def _run_specialist_agent(
@@ -559,23 +588,16 @@ class V1MultiAgentEvaluator:
                             user_id="eval_harness",
                         )
                         msg = types.Content(role="user", parts=parts)
-                        events = [
-                            ev
-                            async for ev in runner.run_async(
-                                user_id="eval_harness",
-                                session_id=session.id,
-                                new_message=msg,
-                            )
-                        ]
-                        final_text = ""
-                        for ev in reversed(events):
-                            content = getattr(ev, "content", None)
-                            ev_parts = getattr(content, "parts", None) or []
-                            texts = [p.text for p in ev_parts if getattr(p, "text", None)]
-                            if texts:
-                                final_text = "\n".join(texts)
-                                break
-
+                        async with asyncio.timeout(self.config.models.agent_turn_timeout_seconds):
+                            events = [
+                                ev
+                                async for ev in runner.run_async(
+                                    user_id="eval_harness",
+                                    session_id=session.id,
+                                    new_message=msg,
+                                )
+                            ]
+                        final_text = join_final_text(events)
                         in_tok, out_tok, calls = _sum_event_tokens(events)
                         cost = self.config.estimate_call_cost_usd(
                             model_id=model_id,
@@ -594,6 +616,14 @@ class V1MultiAgentEvaluator:
                         return final_text, model_id, in_tok, out_tok, calls, cost
                 except Exception as exc:
                     err = str(exc)
+                    logger.warning(
+                        "%s failed on %s (attempt %d): %s: %s",
+                        agent_name,
+                        model_id,
+                        attempt + 1,
+                        type(exc).__name__,
+                        err[:300],
+                    )
                     if "429" in err or "RESOURCE_EXHAUSTED" in err or "503" in err:
                         await asyncio.sleep(2.5 * (attempt + 1))
                         continue
@@ -661,7 +691,8 @@ class V1MultiAgentEvaluator:
             input_tokens=in_tok,
             output_tokens=out_tok,
             estimated_cost_usd=round(cost_usd, 8),
-            degraded_due_to_erp_error=True,
+            degraded_due_to_erp_error=reason == ERP_OUTAGE,
+            decision_source="outage",
         )
 
     def _maybe_request_span(self, case_id: str, vendor_id: str) -> Any:
@@ -708,6 +739,14 @@ def _null_span_ctx() -> _NullSpanContext:
     return _NullSpanContext()
 
 
+def _whole_quantity(raw: Any) -> int:
+    value = float(raw)
+    if value <= 0 or value != int(value):
+        msg = f"Quantity must be a positive whole number, got {raw!r}"
+        raise ValueError(msg)
+    return int(value)
+
+
 def _parse_extracted_invoice(
     raw_text: str,
     fallback_id: str,
@@ -728,7 +767,7 @@ def _parse_extracted_invoice(
         return None
 
     try:
-        data = json.loads(candidate)
+        data = json.loads(sanitize_multiline_json_text(candidate))
         data["invoice_id"] = str(data.get("invoice_id") or fallback_id)
         data["vendor_id"] = str(data.get("vendor_id") or vendor_id)
         po_raw = data.get("po_id")
@@ -738,22 +777,22 @@ def _parse_extracted_invoice(
         tax_r = float(data.get("tax_rate", 0.0))
         if tax_r > 1.0:
             data["tax_rate"] = round(tax_r / 100.0, 4)
-        raw_lines = data.get("lines") or []
+        # A missing or odd value means the PDF was misread. Filling in a default would turn that
+        # into a false "arithmetic error" against the supplier, so the extraction fails instead.
         parsed_lines = [
             InvoiceLineItem(
-                sku=str(item.get("sku", "UNKNOWN")),
-                description=str(item.get("description", "")),
-                quantity=max(1, round(float(item.get("quantity", 1)))),
-                unit_price=float(item.get("unit_price", 0.0)),
-                line_total=float(item.get("line_total", 0.0)),
+                sku=str(item["sku"]).strip(),
+                description=str(item.get("description") or ""),
+                quantity=_whole_quantity(item["quantity"]),
+                unit_price=float(item["unit_price"]),
+                line_total=float(item["line_total"]),
             )
-            for item in raw_lines
-            if isinstance(item, dict)
+            for item in data.get("lines") or []
         ]
         if not parsed_lines:
             return None
         data["lines"] = [ln.model_dump() for ln in parsed_lines]
-        data.setdefault("notes", "")
+        data["notes"] = str(data.get("notes") or "")
         return InvoiceDocument.model_validate(data)
     except Exception:
         return None

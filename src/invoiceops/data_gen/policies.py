@@ -413,5 +413,5 @@ def write_policy_files(output_dir: Path) -> list[PolicyClause]:
     output_dir.mkdir(parents=True, exist_ok=True)
     clauses, docs_md = build_policy_corpus()
     for doc_id, md_text in docs_md.items():
-        (output_dir / f"{doc_id}.md").write_text(md_text, encoding="utf-8")
+        (output_dir / f"{doc_id}.md").write_text(md_text, encoding="utf-8", newline="\n")
     return clauses

@@ -29,7 +29,6 @@ locals {
   sa_roles = [
     "roles/bigquery.dataEditor",
     "roles/bigquery.jobUser",
-    "roles/secretmanager.secretAccessor",
     "roles/cloudtrace.agent",
     "roles/logging.logWriter",
   ]
@@ -53,6 +52,7 @@ resource "google_secret_manager_secret" "gemini_api_key" {
 }
 
 resource "google_secret_manager_secret_iam_member" "invoiceops_access" {
+  # Granted on this one secret only, not on the whole project
   secret_id = google_secret_manager_secret.gemini_api_key.secret_id
   role      = "roles/secretmanager.secretAccessor"
   member    = "serviceAccount:${google_service_account.invoiceops.email}"
@@ -155,6 +155,22 @@ resource "google_cloud_run_v2_service" "agent" {
       env {
         name  = "INVOICEOPS_TIMEOUT_SECONDS"
         value = "120"
+      }
+
+      env {
+        name  = "GCP_PROJECT_ID"
+        value = var.project_id
+      }
+
+      env {
+        name  = "INVOICEOPS_ENABLE_CLOUD_TRACE"
+        value = "true"
+      }
+
+      # The demo key is printed in the README, so anyone can use the service while this is on
+      env {
+        name  = "INVOICEOPS_ALLOW_DEMO_KEY"
+        value = tostring(var.allow_demo_key)
       }
 
       env {

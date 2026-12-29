@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -21,6 +22,8 @@ from opentelemetry.sdk.trace.export import (
 from opentelemetry.trace import Span, Status, StatusCode
 
 from invoiceops.config import AppConfig
+
+logger = logging.getLogger("invoiceops.telemetry")
 
 
 class JsonlSpanExporter(SpanExporter):
@@ -46,6 +49,7 @@ class JsonlSpanExporter(SpanExporter):
                 "parent_span_id": f"{parent.span_id:016x}" if parent else None,
                 "name": sp.name,
                 "status": sp.status.status_code.name,
+                "status_message": sp.status.description,
                 "start_time_ns": start_ns,
                 "end_time_ns": end_ns,
                 "duration_ms": duration_ms,
@@ -96,15 +100,19 @@ class InvoiceOpsTelemetry:
             otlp_exp = OTLPSpanExporter(endpoint=f"{endpoint.rstrip('/')}/v1/traces")
             self.provider.add_span_processor(BatchSpanProcessor(otlp_exp))
 
-        # Automatic Google Cloud Trace export when running in Phase P4 GCP Enterprise mode
-        if config.platform.mode == "gcp_enterprise":
+        # Google Cloud Trace export, switched on by the deployment or by GCP Enterprise mode
+        cloud_trace_flag = os.getenv("INVOICEOPS_ENABLE_CLOUD_TRACE", "").lower()
+        if cloud_trace_flag in {"1", "true", "yes"} or config.platform.mode == "gcp_enterprise":
             try:
                 from opentelemetry.exporter.cloud_trace import CloudTraceSpanExporter
 
-                gcp_exp = CloudTraceSpanExporter(project_id=config.platform.gcp_project_id)
+                gcp_exp = CloudTraceSpanExporter(
+                    project_id=os.getenv("GCP_PROJECT_ID") or config.platform.gcp_project_id
+                )
                 self.provider.add_span_processor(BatchSpanProcessor(gcp_exp))
-            except ImportError:
-                pass
+            except Exception:
+                # Tracing must never stop invoices from being processed, but say that it is off
+                logger.exception("Cloud Trace export was requested but could not be started")
 
         self.tracer = self.provider.get_tracer("invoiceops.tracer", config.config_version)
 

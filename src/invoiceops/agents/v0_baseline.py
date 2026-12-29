@@ -18,6 +18,7 @@ from invoiceops.config import AppConfig
 from invoiceops.mcp_erp.client import ErpUnavailableError, ResilientErpMcpClient
 from invoiceops.schemas import AgentTraceSummary, DecisionOutput, EvidenceItem
 from invoiceops.storage.local_store import LocalSqliteStore
+from invoiceops.tools.security import sanitize_multiline_json_text
 
 JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
@@ -75,12 +76,12 @@ class V0BaselineEvaluatorAgent:
         all_tools_called: list[str] = []
         erp_failed = False
 
-        def search_policy(query: str) -> dict[str, Any]:
+        async def search_policy(query: str) -> dict[str, Any]:
             """Search Accounts Payable policy chunks using plain vector similarity."""
             nonlocal erp_failed
             all_tools_called.append("search_policy")
             try:
-                q_vec = self.embed_query_fn(query)
+                q_vec = await asyncio.to_thread(self.embed_query_fn, query)
                 hits = self.store.search_naive(
                     query_vector=q_vec,
                     top_k=self.config.storage.top_k_clauses,
@@ -191,16 +192,14 @@ class V0BaselineEvaluatorAgent:
         t0 = time.perf_counter()
         last_err: Exception | None = None
 
-        for model_idx, model_id in enumerate(dedup_models):
-            # Reset tool telemetry if retrying on fallback model
-            if model_idx > 0:
+        for model_id in dedup_models:
+            for attempt in range(2):
+                # Every attempt starts the case again, so drop what a failed one collected
                 self.erp_client.reset_case_telemetry()
                 retrieved_clauses.clear()
                 retrieved_ranked_lists.clear()
                 all_tools_called.clear()
                 erp_failed = False
-
-            for attempt in range(2):
                 try:
                     events, final_text = await self._run_adk_once(
                         model_id=model_id,
@@ -218,6 +217,7 @@ class V0BaselineEvaluatorAgent:
                     )
                     output, explanation = _parse_decision_response(final_text)
 
+                    proposed = output.decision
                     # Hard safety guardrail: never guess approval when ERP/retrieval failed
                     if erp_failed and output.decision != "escalate_to_human":
                         output = DecisionOutput(
@@ -245,6 +245,8 @@ class V0BaselineEvaluatorAgent:
                         output_tokens=out_tok,
                         estimated_cost_usd=cost_usd,
                         degraded_due_to_erp_error=erp_failed,
+                        decision_source="outage" if erp_failed else "agent",
+                        agent_proposed_decision=proposed,
                     )
                 except Exception as exc:
                     last_err = exc
@@ -267,14 +269,15 @@ class V0BaselineEvaluatorAgent:
             resolved_model=dedup_models[0],
             retrieved_clause_ids=list(retrieved_clauses),
             tools_called=list(all_tools_called),
-            llm_calls=1,
+            llm_calls=0,
             tool_calls=len(all_tools_called),
             erp_retries=self.erp_client.case_retries,
             latency_ms=latency_ms,
             input_tokens=0,
             output_tokens=0,
             estimated_cost_usd=0.0,
-            degraded_due_to_erp_error=True,
+            degraded_due_to_erp_error=False,
+            decision_source="outage",
         )
 
     async def _run_adk_once(
@@ -313,23 +316,34 @@ class V0BaselineEvaluatorAgent:
                 types.Part.from_text(text=prompt_text),
             ],
         )
-        events = [
-            ev
-            async for ev in runner.run_async(
-                user_id="eval_harness",
-                session_id=session.id,
-                new_message=user_msg,
-            )
+        async with asyncio.timeout(self.config.models.agent_turn_timeout_seconds):
+            events = [
+                ev
+                async for ev in runner.run_async(
+                    user_id="eval_harness",
+                    session_id=session.id,
+                    new_message=user_msg,
+                )
+            ]
+        return events, join_final_text(events)
+
+
+def join_final_text(events: list[Any]) -> str:
+    """Return the model's last answer, joining its parts exactly as they were streamed.
+
+    A part boundary can fall inside a JSON string or number. Joining with a newline there makes
+    valid model output unparseable (FL-007), so nothing is inserted.
+    """
+    for ev in reversed(events):
+        content = getattr(ev, "content", None)
+        texts = [
+            part.text
+            for part in (getattr(content, "parts", None) or [])
+            if getattr(part, "text", None) and not getattr(part, "thought", False)
         ]
-        final_text = ""
-        for ev in reversed(events):
-            content = getattr(ev, "content", None)
-            parts = getattr(content, "parts", None) or []
-            texts = [p.text for p in parts if getattr(p, "text", None)]
-            if texts:
-                final_text = "\n".join(texts)
-                break
-        return events, final_text
+        if texts:
+            return "".join(texts)
+    return ""
 
 
 def _sum_event_tokens(events: list[Any]) -> tuple[int, int, int]:
@@ -372,7 +386,7 @@ def _parse_decision_response(raw_text: str) -> tuple[DecisionOutput, str]:
         )
 
     try:
-        data = json.loads(candidate_json)
+        data = json.loads(sanitize_multiline_json_text(candidate_json))
         explanation = str(data.pop("explanation", "")).strip()
         if not explanation:
             prefix = raw_text[: raw_text.find("{")].strip()
@@ -398,7 +412,7 @@ def _parse_decision_response(raw_text: str) -> tuple[DecisionOutput, str]:
         return (
             DecisionOutput(
                 decision="escalate_to_human",
-                reason_codes=["SCHEMA_VALIDATION_FAILED"],
+                reason_codes=["DECISION_PARSE_FAILED"],
                 evidence=[],
                 confidence=0.0,
             ),

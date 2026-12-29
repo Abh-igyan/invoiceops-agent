@@ -74,6 +74,8 @@ class ModelsConfig(BaseModel):
     embedding_text_fallback: str
     paid_frontier_reference: str
     fallback_chain: list[str] = Field(default_factory=list)
+    # Longest wait for one agent turn before the next model is tried
+    agent_turn_timeout_seconds: float = Field(default=60.0, gt=0)
     generation_defaults: GenerationDefaults
     pricing_usd_per_1m_tokens: dict[str, ModelRate]
 
