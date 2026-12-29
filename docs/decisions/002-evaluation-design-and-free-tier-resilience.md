@@ -4,6 +4,10 @@
 - **Date:** 2026-11-17
 - **Phase:** P1 (Dataset, Mock ERP + MCP, Evaluation Harness, `v0` Baseline)
 
+> **Update, 2026-12-29.** The 40 judge labels were written by the data generator, so the kappa shows that
+> the judge can follow a simple rule, not that it agrees with people. A saved result is now reused only if
+> the code that made it is the same. Outages are reported apart from wrong decisions.
+
 ---
 
 ## 1. Context

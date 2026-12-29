@@ -4,6 +4,10 @@
 - **Date:** 2026-11-17
 - **Phase:** P2 (`v1` Multi-Agent + OpenTelemetry Tracing)
 
+> **Update, 2026-12-29.** Two statements here describe a plan, not the code. The service does not pause and
+> resume after a person has decided: it ends with `escalate_to_human`. Cloud Trace export did not attach
+> by itself; it now does when `INVOICEOPS_ENABLE_CLOUD_TRACE=true`.
+
 ---
 
 ## 1. Context

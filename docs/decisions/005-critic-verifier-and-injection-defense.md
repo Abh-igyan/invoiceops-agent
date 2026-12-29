@@ -4,6 +4,14 @@
 - **Date:** 2026-11-19
 - **Phase:** P3 (`v4` Reliability & Safety Experiment — `EXP-005`)
 
+> **Update, 2026-12-29 (`p1.1.0`).** Layer 3 changed. Before, code could turn a cautious agent answer
+> into an approval, for example "ask a person" at 0.30 confidence. Now `settle_decision()` never turns
+> another answer into an approval: that needs the agent, the rules, a confidence of at least 0.80 and a critic
+> that answered. The agents no longer write a payment hold. They ask for one, and code writes it once,
+> after the decision is final. The scanner of layer 1 missed 2 of the project's own 3 injection texts and
+> now covers more wording and all identifiers. `EXP-005` in this record means `EXP-004`.
+> See [AUDIT-2026-12](../AUDIT-2026-12.md).
+
 ---
 
 ## 1. Context
